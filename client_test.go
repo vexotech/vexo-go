@@ -590,7 +590,7 @@ func TestReportsA2xxWhoseBodyBreaksOffOnItsLastAttemptAndOpensTheCircuit(t *test
 	}
 	got := errs.vexoErrors(t)
 	if len(got) != 2 || got[0].Status != 0 || len(got[0].Batch) != 1 || !errors.Is(got[0], io.ErrUnexpectedEOF) ||
-		got[1].Status != 500 {
+		!strings.HasPrefix(got[0].Error(), "vexo: batch sent, but its HTTP 200 response broke off: ") || got[1].Status != 500 {
 		t.Errorf("errors = %v, want e1's with status 0 and the read error, then e2's with status 500", got)
 	}
 }

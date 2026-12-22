@@ -108,11 +108,15 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		wait := backoff(attempt)
 		switch {
 		// A 2xx whose body breaks off counts as a network error: its lists of dropped and failed messages are
-		// lost. The API stores a resent message ID once.
+		// lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
 		case resp == nil || err != nil && resp.StatusCode/100 == 2:
 			if last {
 				c.circuitOpen = true
-				return &Error{msg: "vexo: batch not sent: " + err.Error(), Batch: batch, Err: err}
+				msg := "vexo: batch not sent: "
+				if resp != nil {
+					msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
+				}
+				return &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 			}
 		case resp.StatusCode/100 == 2:
 			c.circuitOpen = false
