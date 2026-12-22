@@ -37,10 +37,11 @@ type apiRequest struct {
 }
 
 type apiResponse struct {
-	status int
-	header map[string]string
-	body   string
-	hangUp bool // close the connection without a response
+	status   int
+	header   map[string]string
+	body     string
+	hangUp   bool // close the connection without a response
+	breakOff bool // send the status line, header, Content-Length: 100 and part of a body (body is ignored), then close the connection
 }
 
 func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
@@ -65,8 +66,16 @@ func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
 		if held != nil {
 			<-held
 		}
-		if next.hangUp {
-			conn, _, _ := w.(http.Hijacker).Hijack()
+		if next.hangUp || next.breakOff {
+			conn, buf, _ := w.(http.Hijacker).Hijack()
+			if next.breakOff {
+				fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\nContent-Length: 100\r\n", next.status, http.StatusText(next.status))
+				for name, value := range next.header {
+					fmt.Fprintf(buf, "%s: %s\r\n", name, value)
+				}
+				fmt.Fprint(buf, "\r\n{\"success\":")
+				buf.Flush()
+			}
 			conn.Close()
 			return
 		}
@@ -528,13 +537,108 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	}
 }
 
+func TestDoesNotRetryA4xxWhoseBodyBreaksOffAndKeepsTheCircuitClosed(t *testing.T) {
+	retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+	api := newFakeAPI(t, apiResponse{status: 400, breakOff: true}, retry, apiResponse{status: 200})
+	c, errs := newClient(t, api.URL, Config{FlushAt: 1, MaxRetries: 1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e1"}))
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e2"}))
+	must(t, c.Flush(context.Background()))
+
+	// e1 isn't retried; e2 still gets its retry, so the circuit stayed closed.
+	if got := api.events(); fmt.Sprint(got) != "[e1 e2 e2]" {
+		t.Errorf("requests = %v, want [e1 e2 e2]", got)
+	}
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 400 || len(got[0].Batch) != 1 {
+		t.Fatalf("errors = %v, want one with status 400 and the batch", got)
+	}
+	if !errors.Is(got[0], io.ErrUnexpectedEOF) || !strings.HasSuffix(got[0].Error(), "(body cut off: unexpected EOF)") {
+		t.Errorf("error = %q (Err %v), want the read error kept and named", got[0], got[0].Err)
+	}
+}
+
+func TestRetriesA2xxWhoseBodyBreaksOff(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 200, breakOff: true})
+	c, errs := newClient(t, api.URL, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 2 || requests[1].batch[0]["messageId"] != requests[0].batch[0]["messageId"] {
+		t.Errorf("got %d requests, want 2 with the same messageId", len(requests))
+	}
+	if len(errs.all()) != 0 {
+		t.Errorf("errors: %v", errs.all())
+	}
+}
+
+func TestReportsA2xxWhoseBodyBreaksOffOnItsLastAttemptAndOpensTheCircuit(t *testing.T) {
+	cut := apiResponse{status: 200, breakOff: true}
+	api := newFakeAPI(t, cut, cut, apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}})
+	c, errs := newClient(t, api.URL, Config{FlushAt: 1, MaxRetries: 1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e1"}))
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e2"}))
+	must(t, c.Flush(context.Background()))
+
+	// e1 is cut off on both attempts, so it's reported and opens the circuit: e2 gets a single attempt.
+	if got := api.events(); fmt.Sprint(got) != "[e1 e1 e2]" {
+		t.Errorf("requests = %v, want [e1 e1 e2]", got)
+	}
+	got := errs.vexoErrors(t)
+	if len(got) != 2 || got[0].Status != 0 || len(got[0].Batch) != 1 || !errors.Is(got[0], io.ErrUnexpectedEOF) ||
+		!strings.HasPrefix(got[0].Error(), "vexo: batch sent, but its HTTP 200 response broke off: ") || got[1].Status != 500 {
+		t.Errorf("errors = %v, want e1's with status 0 and the read error, then e2's with status 500", got)
+	}
+}
+
+func TestReportsTheStatusOfA5xxWhoseBodyBreaksOff(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 503, breakOff: true})
+	c, errs := newClient(t, api.URL, Config{MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 503 || len(got[0].Batch) != 1 {
+		t.Fatalf("errors = %v, want one with status 503 and the batch", got)
+	}
+	if !errors.Is(got[0], io.ErrUnexpectedEOF) || !strings.HasSuffix(got[0].Error(), "(body cut off: unexpected EOF)") {
+		t.Errorf("error = %q (Err %v), want the read error kept and named", got[0], got[0].Err)
+	}
+}
+
+func TestRetriesA5xxWhoseBodyBreaksOffAndHonorsRetryAfter(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 503, breakOff: true, header: map[string]string{"Retry-After": "0"}})
+	c, errs := newClient(t, api.URL, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	started := time.Now()
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 2 || requests[1].batch[0]["messageId"] != requests[0].batch[0]["messageId"] {
+		t.Errorf("got %d requests, want 2 with the same messageId", len(requests))
+	}
+	// A backoff would wait at least 500 ms; Retry-After 0 retries at once.
+	if elapsed := time.Since(started); elapsed > 400*time.Millisecond {
+		t.Errorf("flush took %v, want the Retry-After of 0", elapsed)
+	}
+	if len(errs.all()) != 0 {
+		t.Errorf("errors: %v", errs.all())
+	}
+}
+
 func TestGivesUpAfterMaxRetries(t *testing.T) {
 	retryNow := map[string]string{"Retry-After": "0"}
 	for _, tc := range []struct {
 		maxRetries, requests int
 	}{{2, 3}, {-1, 1}} {
-		api := newFakeAPI(t, apiResponse{500, retryNow, "", false}, apiResponse{500, retryNow, "", false},
-			apiResponse{500, retryNow, "", false}, apiResponse{500, retryNow, "", false})
+		api := newFakeAPI(t, apiResponse{status: 500, header: retryNow}, apiResponse{status: 500, header: retryNow},
+			apiResponse{status: 500, header: retryNow}, apiResponse{status: 500, header: retryNow})
 		c, errs := newClient(t, api.URL, Config{MaxRetries: tc.maxRetries})
 
 		must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))

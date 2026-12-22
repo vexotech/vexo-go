@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	version     = "0.1.0"
+	version     = "0.1.1"
 	defaultHost = "https://api.vexo.co"
 	// The API rejects a batch of more than 500 messages or a body over 5 MB.
 	maxBatchSize  = 500

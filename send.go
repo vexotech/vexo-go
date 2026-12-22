@@ -21,8 +21,9 @@ const (
 type Error struct {
 	// Status is the HTTP status of a rejected batch, or 0.
 	Status int
-	// Batch holds the JSON of the messages that weren't sent: a batch that failed or was
-	// rejected, or what was still queued at the shutdown deadline.
+	// Batch holds the JSON of the messages that weren't delivered: a batch that failed (including
+	// one whose 2xx response broke off, which the API may have stored) or was rejected, or what
+	// was still queued at the shutdown deadline.
 	Batch []json.RawMessage
 	// Dropped lists the messages the API dropped, or still reported as failed after the last
 	// retry, each with the API's reason.
@@ -107,10 +108,16 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		last := attempt >= maxRetries || c.ctx.Err() != nil
 		wait := backoff(attempt)
 		switch {
-		case err != nil:
+		// A 2xx whose body breaks off counts as a network error: its lists of dropped and failed messages are
+		// lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
+		case resp == nil || err != nil && resp.StatusCode/100 == 2:
 			if last {
 				c.circuitOpen = true
-				return &Error{msg: "vexo: batch not sent: " + err.Error(), Batch: batch, Err: err}
+				msg := "vexo: batch not sent: "
+				if resp != nil {
+					msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
+				}
+				return &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 			}
 		case resp.StatusCode/100 == 2:
 			c.circuitOpen = false
@@ -135,19 +142,20 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			if last {
 				c.circuitOpen = true
-				return rejected(resp.StatusCode, body, batch)
+				return rejected(resp.StatusCode, body, err, batch)
 			}
 			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 				wait = d
 			}
 		default:
-			return rejected(resp.StatusCode, body, batch)
+			return rejected(resp.StatusCode, body, err, batch)
 		}
 		c.sleep(wait)
 	}
 }
 
-// post sends one request. The response body is read and closed.
+// post sends one request and reads and closes the response body. Once the headers arrive, it
+// returns the response, what was read of the body, and any error that cut the body off.
 func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	var payload bytes.Buffer
 	payload.WriteString(`{"batch":[`)
@@ -172,10 +180,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, nil, err
-	}
-	return resp, body, nil
+	return resp, body, err
 }
 
 // report sends the messages listed in an API response's dropped or failed list to OnError.
@@ -204,8 +209,13 @@ func (c *Client) sleep(d time.Duration) {
 	}
 }
 
-func rejected(status int, body []byte, batch []json.RawMessage) *Error {
-	return &Error{Status: status, Batch: batch, msg: fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)}
+// rejected reports a batch the API answered with a status other than 2xx. bodyErr, if any, cut the body off.
+func rejected(status int, body []byte, bodyErr error, batch []json.RawMessage) *Error {
+	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
+	if bodyErr != nil {
+		msg += " (body cut off: " + bodyErr.Error() + ")"
+	}
+	return &Error{Status: status, Batch: batch, Err: bodyErr, msg: msg}
 }
 
 // pick returns the messages of batch at the indexes in results.
