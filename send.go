@@ -147,7 +147,9 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 	}
 }
 
-// post sends one request. The response body is read and closed.
+// post sends one request. The response body is read and closed. A 2xx whose body breaks off is
+// an error, so the batch is sent again: its lists of dropped and failed messages are lost, and the
+// API ignores a message ID it already stored. Any other status stands, with what was read of its body.
 func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	var payload bytes.Buffer
 	payload.WriteString(`{"batch":[`)
@@ -172,7 +174,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+	if err != nil && resp.StatusCode/100 == 2 {
 		return nil, nil, err
 	}
 	return resp, body, nil

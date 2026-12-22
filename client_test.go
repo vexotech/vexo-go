@@ -533,6 +533,54 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	}
 }
 
+func TestDoesNotRetryA4xxWhoseBodyBreaksOffAndKeepsTheCircuitClosed(t *testing.T) {
+	retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+	api := newFakeAPI(t, apiResponse{status: 400, breakOff: true}, retry, apiResponse{status: 200})
+	c, errs := newClient(t, api.URL, Config{FlushAt: 1, MaxRetries: 1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e1"}))
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e2"}))
+	must(t, c.Flush(context.Background()))
+
+	// e1 isn't retried; e2 still gets its retry, so the circuit stayed closed.
+	if got := api.events(); fmt.Sprint(got) != "[e1 e2 e2]" {
+		t.Errorf("requests = %v, want [e1 e2 e2]", got)
+	}
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 400 || len(got[0].Batch) != 1 {
+		t.Errorf("errors = %v, want one with status 400 and the batch", got)
+	}
+}
+
+func TestRetriesA2xxWhoseBodyBreaksOff(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 200, breakOff: true})
+	c, errs := newClient(t, api.URL, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 2 || requests[1].batch[0]["messageId"] != requests[0].batch[0]["messageId"] {
+		t.Errorf("got %d requests, want 2 with the same messageId", len(requests))
+	}
+	if len(errs.all()) != 0 {
+		t.Errorf("errors: %v", errs.all())
+	}
+}
+
+func TestReportsTheStatusOfA5xxWhoseBodyBreaksOff(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 503, breakOff: true})
+	c, errs := newClient(t, api.URL, Config{MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 503 || len(got[0].Batch) != 1 {
+		t.Errorf("errors = %v, want one with status 503 and the batch", got)
+	}
+}
+
 func TestGivesUpAfterMaxRetries(t *testing.T) {
 	retryNow := map[string]string{"Retry-After": "0"}
 	for _, tc := range []struct {
