@@ -107,7 +107,9 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		last := attempt >= maxRetries || c.ctx.Err() != nil
 		wait := backoff(attempt)
 		switch {
-		case err != nil:
+		// A 2xx whose body breaks off counts as a network error: its lists of dropped and failed messages are
+		// lost. The API stores a resent message ID once.
+		case resp == nil || err != nil && resp.StatusCode/100 == 2:
 			if last {
 				c.circuitOpen = true
 				return &Error{msg: "vexo: batch not sent: " + err.Error(), Batch: batch, Err: err}
@@ -147,9 +149,8 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 	}
 }
 
-// post sends one request. The response body is read and closed. A 2xx whose body breaks off is
-// an error, so the batch is sent again: its lists of dropped and failed messages are lost, and the
-// API ignores a message ID it already stored. Any other status stands, with what was read of its body.
+// post sends one request and reads and closes the response body. Once the headers arrive, it
+// returns the response, what was read of the body, and any error that cut the body off.
 func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	var payload bytes.Buffer
 	payload.WriteString(`{"batch":[`)
@@ -174,10 +175,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil && resp.StatusCode/100 == 2 {
-		return nil, nil, err
-	}
-	return resp, body, nil
+	return resp, body, err
 }
 
 // report sends the messages listed in an API response's dropped or failed list to OnError.
