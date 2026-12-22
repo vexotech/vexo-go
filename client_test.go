@@ -575,6 +575,26 @@ func TestRetriesA2xxWhoseBodyBreaksOff(t *testing.T) {
 	}
 }
 
+func TestReportsA2xxWhoseBodyBreaksOffOnItsLastAttemptAndOpensTheCircuit(t *testing.T) {
+	cut := apiResponse{status: 200, breakOff: true}
+	api := newFakeAPI(t, cut, cut, apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}})
+	c, errs := newClient(t, api.URL, Config{FlushAt: 1, MaxRetries: 1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e1"}))
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e2"}))
+	must(t, c.Flush(context.Background()))
+
+	// e1 is cut off on both attempts, so it's reported and opens the circuit: e2 gets a single attempt.
+	if got := api.events(); fmt.Sprint(got) != "[e1 e1 e2]" {
+		t.Errorf("requests = %v, want [e1 e1 e2]", got)
+	}
+	got := errs.vexoErrors(t)
+	if len(got) != 2 || got[0].Status != 0 || len(got[0].Batch) != 1 || !errors.Is(got[0], io.ErrUnexpectedEOF) ||
+		got[1].Status != 500 {
+		t.Errorf("errors = %v, want e1's with status 0 and the read error, then e2's with status 500", got)
+	}
+}
+
 func TestReportsTheStatusOfA5xxWhoseBodyBreaksOff(t *testing.T) {
 	api := newFakeAPI(t, apiResponse{status: 503, breakOff: true})
 	c, errs := newClient(t, api.URL, Config{MaxRetries: -1})
