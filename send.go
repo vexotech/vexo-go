@@ -137,13 +137,13 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			if last {
 				c.circuitOpen = true
-				return rejected(resp.StatusCode, body, batch)
+				return rejected(resp.StatusCode, body, err, batch)
 			}
 			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 				wait = d
 			}
 		default:
-			return rejected(resp.StatusCode, body, batch)
+			return rejected(resp.StatusCode, body, err, batch)
 		}
 		c.sleep(wait)
 	}
@@ -204,8 +204,13 @@ func (c *Client) sleep(d time.Duration) {
 	}
 }
 
-func rejected(status int, body []byte, batch []json.RawMessage) *Error {
-	return &Error{Status: status, Batch: batch, msg: fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)}
+// rejected reports a batch the API answered with a status other than 2xx. bodyErr, if any, cut the body off.
+func rejected(status int, body []byte, bodyErr error, batch []json.RawMessage) *Error {
+	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
+	if bodyErr != nil {
+		msg += " (body cut off: " + bodyErr.Error() + ")"
+	}
+	return &Error{Status: status, Batch: batch, Err: bodyErr, msg: msg}
 }
 
 // pick returns the messages of batch at the indexes in results.

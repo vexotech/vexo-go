@@ -548,7 +548,10 @@ func TestDoesNotRetryA4xxWhoseBodyBreaksOffAndKeepsTheCircuitClosed(t *testing.T
 	}
 	got := errs.vexoErrors(t)
 	if len(got) != 1 || got[0].Status != 400 || len(got[0].Batch) != 1 {
-		t.Errorf("errors = %v, want one with status 400 and the batch", got)
+		t.Fatalf("errors = %v, want one with status 400 and the batch", got)
+	}
+	if !errors.Is(got[0], io.ErrUnexpectedEOF) || !strings.HasSuffix(got[0].Error(), "(body cut off: unexpected EOF)") {
+		t.Errorf("error = %q (Err %v), want the read error kept and named", got[0], got[0].Err)
 	}
 }
 
