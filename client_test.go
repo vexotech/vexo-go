@@ -37,10 +37,11 @@ type apiRequest struct {
 }
 
 type apiResponse struct {
-	status int
-	header map[string]string
-	body   string
-	hangUp bool // close the connection without a response
+	status   int
+	header   map[string]string
+	body     string
+	hangUp   bool // close the connection without a response
+	breakOff bool // send the status line and part of the body, then close the connection
 }
 
 func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
@@ -65,8 +66,12 @@ func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
 		if held != nil {
 			<-held
 		}
-		if next.hangUp {
-			conn, _, _ := w.(http.Hijacker).Hijack()
+		if next.hangUp || next.breakOff {
+			conn, buf, _ := w.(http.Hijacker).Hijack()
+			if next.breakOff {
+				fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\nContent-Length: 100\r\n\r\n{\"success\":", next.status, http.StatusText(next.status))
+				buf.Flush()
+			}
 			conn.Close()
 			return
 		}
@@ -533,8 +538,8 @@ func TestGivesUpAfterMaxRetries(t *testing.T) {
 	for _, tc := range []struct {
 		maxRetries, requests int
 	}{{2, 3}, {-1, 1}} {
-		api := newFakeAPI(t, apiResponse{500, retryNow, "", false}, apiResponse{500, retryNow, "", false},
-			apiResponse{500, retryNow, "", false}, apiResponse{500, retryNow, "", false})
+		api := newFakeAPI(t, apiResponse{status: 500, header: retryNow}, apiResponse{status: 500, header: retryNow},
+			apiResponse{status: 500, header: retryNow}, apiResponse{status: 500, header: retryNow})
 		c, errs := newClient(t, api.URL, Config{MaxRetries: tc.maxRetries})
 
 		must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
