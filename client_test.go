@@ -41,7 +41,7 @@ type apiResponse struct {
 	header   map[string]string
 	body     string
 	hangUp   bool // close the connection without a response
-	breakOff bool // send the status line and part of the body, then close the connection
+	breakOff bool // send the status line, header, Content-Length: 100 and part of a body (body is ignored), then close the connection
 }
 
 func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
