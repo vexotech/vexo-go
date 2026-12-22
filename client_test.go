@@ -69,7 +69,11 @@ func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
 		if next.hangUp || next.breakOff {
 			conn, buf, _ := w.(http.Hijacker).Hijack()
 			if next.breakOff {
-				fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\nContent-Length: 100\r\n\r\n{\"success\":", next.status, http.StatusText(next.status))
+				fmt.Fprintf(buf, "HTTP/1.1 %d %s\r\nContent-Length: 100\r\n", next.status, http.StatusText(next.status))
+				for name, value := range next.header {
+					fmt.Fprintf(buf, "%s: %s\r\n", name, value)
+				}
+				fmt.Fprint(buf, "\r\n{\"success\":")
 				buf.Flush()
 			}
 			conn.Close()
@@ -580,7 +584,31 @@ func TestReportsTheStatusOfA5xxWhoseBodyBreaksOff(t *testing.T) {
 
 	got := errs.vexoErrors(t)
 	if len(got) != 1 || got[0].Status != 503 || len(got[0].Batch) != 1 {
-		t.Errorf("errors = %v, want one with status 503 and the batch", got)
+		t.Fatalf("errors = %v, want one with status 503 and the batch", got)
+	}
+	if !errors.Is(got[0], io.ErrUnexpectedEOF) || !strings.HasSuffix(got[0].Error(), "(body cut off: unexpected EOF)") {
+		t.Errorf("error = %q (Err %v), want the read error kept and named", got[0], got[0].Err)
+	}
+}
+
+func TestRetriesA5xxWhoseBodyBreaksOffAndHonorsRetryAfter(t *testing.T) {
+	api := newFakeAPI(t, apiResponse{status: 503, breakOff: true, header: map[string]string{"Retry-After": "0"}})
+	c, errs := newClient(t, api.URL, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	started := time.Now()
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 2 || requests[1].batch[0]["messageId"] != requests[0].batch[0]["messageId"] {
+		t.Errorf("got %d requests, want 2 with the same messageId", len(requests))
+	}
+	// A backoff would wait at least 500 ms; Retry-After 0 retries at once.
+	if elapsed := time.Since(started); elapsed > 400*time.Millisecond {
+		t.Errorf("flush took %v, want the Retry-After of 0", elapsed)
+	}
+	if len(errs.all()) != 0 {
+		t.Errorf("errors: %v", errs.all())
 	}
 }
 
