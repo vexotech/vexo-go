@@ -724,6 +724,30 @@ func TestNamesAnHTTPSHostThatAnswersPlainHTTP(t *testing.T) {
 	}
 }
 
+// A transport that fails every request with err.
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+func TestDoesNotNameTheSchemeForAnHTTPAnswerFromAProxysConnect(t *testing.T) {
+	// As http.Client does: only the TLS error itself is an https Host that answers plain HTTP, not one a proxy's
+	// CONNECT wraps, which is the proxy answering.
+	saved := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	http.DefaultTransport = failingTransport{&net.OpError{Op: "proxyconnect", Net: "tcp",
+		Err: tls.RecordHeaderError{RecordHeader: [5]byte{'H', 'T', 'T', 'P', '/'}}}} // no request leaves the process
+	c, errs := newClient(t, "https://127.0.0.1:9", Config{MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, c.Flush(context.Background()))
+
+	var op *net.OpError
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || errors.Is(got[0], http.ErrSchemeMismatch) || !errors.As(got[0], &op) {
+		t.Errorf("errors = %v, want the proxy's error, not http.ErrSchemeMismatch", got)
+	}
+}
+
 func TestDoesNotNameTheSchemeForATLSFailureThatIsNotPlainHTTP(t *testing.T) {
 	// A server that answers the TLS handshake with something other than HTTP is a failed handshake, as http.Client
 	// reports it, not an https Host that answers plain HTTP.

@@ -20,7 +20,7 @@ const (
 	maxBackoff    = 30 * time.Second
 	maxRetryAfter = 60 * time.Second
 
-	// The hint in every OnError message about a misconfigured Host, the same in every Vexo SDK.
+	// The hint in the OnError messages for a redirect and for a port past 65535, the same in every Vexo SDK.
 	checkHost = "check the host setting"
 )
 
