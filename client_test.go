@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -219,7 +220,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
-	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://", "http://:8080"} {
+	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://"} {
 		if _, err := New("key", Config{Host: host}); err == nil {
 			t.Errorf("New accepted the Host %q", host)
 		}
@@ -1061,6 +1062,43 @@ func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.
 				t.Errorf("error = %v, want it to wrap %v", got[0], tc.cause)
 			}
 		})
+	}
+}
+
+func TestCloseReportsANetworkErrorWhenItsDeadlineEndsTheWait(t *testing.T) {
+	// The deadline comes before the backoff (at least 500 ms) ends: the refused connection is reported, not the
+	// cancelled request that would follow (SPEC C17).
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	host := "http://" + listener.Addr().String()
+	listener.Close() // connections are refused from now on
+	c, errs := newClient(t, host, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+	}
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 0 || len(got[0].Batch) != 1 ||
+		!strings.HasPrefix(got[0].Error(), "vexo: batch not sent: Post ") || !errors.Is(got[0], syscall.ECONNREFUSED) {
+		t.Fatalf("errors = %v, want 1 error without a status that wraps the refused connection", got)
+	}
+}
+
+func TestSendsToThisMachineWhenHostHasAPortButNoHostName(t *testing.T) {
+	// Go dials this machine for an empty host name, so such a Host has always delivered: New keeps accepting it,
+	// as a new error from New in a patch release could stop an app that starts today (EM decision).
+	api := newFakeAPI(t)
+	_, port, err := net.SplitHostPort(api.Listener.Addr().String())
+	must(t, err)
+	c, errs := newClient(t, "http://:"+port, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, c.Flush(context.Background()))
+
+	if len(api.snapshot()) != 1 || len(errs.all()) != 0 {
+		t.Errorf("%d request(s), errors = %v, want 1 request and no error", len(api.snapshot()), errs.all())
 	}
 }
 

@@ -153,7 +153,7 @@ func New(apiKey string, config Config) (*Client, error) {
 	}
 	// The error doesn't repeat Host: it can hold a password that url.Parse doesn't find, as in user:secret@host.
 	u, err := url.Parse(host)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, errors.New("vexo: Host must be an http or https URL")
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)
