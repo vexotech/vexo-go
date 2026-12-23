@@ -201,7 +201,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	c, err := New("key", Config{})
 	must(t, err)
 	defer c.Close(context.Background())
-	got := []any{c.url, c.flushAt, c.flushInterval, c.maxRetries, c.maxQueueSize, c.http.Timeout, c.shutdownTimeout}
+	got := []any{c.url, c.flushAt, c.flushInterval, c.maxRetries, c.maxQueueSize, c.timeout, c.shutdownTimeout}
 	want := []any{"https://api.vexo.co/v1/batch", 100, 10 * time.Second, 3, 10000, 10 * time.Second, 10 * time.Second}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("defaults = %v, want %v", got, want)
@@ -546,31 +546,71 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	}
 }
 
-func TestDoesNotFollowARedirectAndReportsItWithoutOpeningTheCircuit(t *testing.T) {
-	for _, status := range []int{301, 308} {
-		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			api := newFakeAPI(t, apiResponse{status: status, header: map[string]string{"Location": "/v1/batch"}},
-				apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}})
-			c, errs := newClient(t, api.URL, Config{})
+func TestDoesNotFollowARedirectAndReportsItWithoutChangingTheCircuit(t *testing.T) {
+	const message = "vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting"
+	at := map[string]string{"Location": "/v1/batch"}
+	for _, test := range []struct {
+		name     string
+		response apiResponse
+		want     string
+	}{
+		{"301", apiResponse{status: 301, header: at}, message + " (Location: /v1/batch)"},
+		{"308", apiResponse{status: 308, header: at}, message + " (Location: /v1/batch)"},
+		{"302 without a Location", apiResponse{status: 302}, message},
+		// Go's http.Client fails a redirect whose Location it can't parse before it asks CheckRedirect.
+		{"301 whose Location doesn't parse", apiResponse{status: 301, header: map[string]string{"Location": "http://[::1"}},
+			message + " (Location: http://[::1)"},
+		{"307 whose body breaks off", apiResponse{status: 307, header: at, breakOff: true},
+			message + " (Location: /v1/batch) (body cut off: unexpected EOF)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+			api := newFakeAPI(t, test.response, retry, retry, test.response, retry)
+			c, errs := newClient(t, api.URL, Config{MaxRetries: 1})
 
-			must(t, c.Capture(Capture{DistinctID: "u", Event: "moved"}))
-			must(t, c.Flush(context.Background()))
-			must(t, c.Capture(Capture{DistinctID: "u", Event: "next"}))
-			must(t, c.Flush(context.Background()))
+			for _, event := range []string{"moved", "next", "again", "last"} {
+				must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+				must(t, c.Flush(context.Background()))
+			}
 
-			// The redirect isn't followed or retried, and "next" still gets its retry after the 500.
+			// Each redirect is reported, not followed or retried. It doesn't open the circuit: "next" still gets
+			// its retry, and uses it up. Nor does it close the circuit "next" opened: "last" gets a single attempt.
 			api.mu.Lock()
 			gets := api.gets
 			api.mu.Unlock()
-			if got := api.events(); fmt.Sprint(got) != "[moved next next]" || gets != 0 {
-				t.Errorf("POSTs = %v and %d GET(s), want [moved next next] and none", got, gets)
+			if got := api.events(); fmt.Sprint(got) != "[moved next next again last]" || gets != 0 {
+				t.Errorf("POSTs = %v and %d GET(s), want [moved next next again last] and none", got, gets)
 			}
 			got := errs.vexoErrors(t)
-			want := fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting (Location: /v1/batch)", status)
-			if len(got) != 1 || got[0].Status != status || len(got[0].Batch) != 1 || got[0].Error() != want {
-				t.Errorf("errors = %v, want one with status %d, the batch, and %q", got, status, want)
+			want := fmt.Sprintf(test.want, test.response.status)
+			if len(got) != 4 || got[1].Status != 500 || got[3].Status != 500 {
+				t.Fatalf("errors = %v, want the redirect, the 500, the redirect, the 500", got)
+			}
+			for _, e := range []*Error{got[0], got[2]} {
+				if e.Status != test.response.status || len(e.Batch) != 1 || e.Error() != want {
+					t.Errorf("error = %v, want status %d, the batch, and %q", e, test.response.status, want)
+				}
 			}
 		})
+	}
+}
+
+func TestTimesOutARequestAtTimeout(t *testing.T) {
+	api := newFakeAPI(t)
+	c, errs := newClient(t, api.URL, Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
+	api.hold(t)
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "slow"}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, c.Flush(ctx))
+
+	got := errs.vexoErrors(t)
+	prefix := fmt.Sprintf("vexo: batch not sent: Post %q: ", api.URL+"/v1/batch")
+	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
+		!strings.HasPrefix(got[0].Error(), prefix) {
+		t.Errorf("errors = %v, want one without a status that starts with %q and wraps context.DeadlineExceeded",
+			got, prefix)
 	}
 }
 

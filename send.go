@@ -2,12 +2,14 @@ package vexo
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
@@ -171,16 +173,21 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	payload.WriteString("]}")
 
-	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.url, &payload)
+	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, &payload)
 	if err != nil {
 		return nil, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("User-Agent", "vexo-go/"+version)
-	resp, err := c.http.Do(req)
+	// A redirect is reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body
+	// after a 301, 302, or 303, and a 200 to that GET would count as delivered. The transport alone never follows
+	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
+	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)

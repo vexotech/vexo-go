@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -117,7 +116,7 @@ type Client struct {
 	maxQueueSize    int
 	shutdownTimeout time.Duration
 	onError         func(error)
-	http            *http.Client
+	timeout         time.Duration
 
 	mu     sync.Mutex
 	queue  []json.RawMessage
@@ -169,16 +168,11 @@ func New(apiKey string, config Config) (*Client, error) {
 		maxQueueSize:    orDefault(config.MaxQueueSize, 10000),
 		shutdownTimeout: orDefault(config.ShutdownTimeout, 10*time.Second),
 		onError:         onError,
-		http: &http.Client{
-			Timeout: orDefault(config.Timeout, 10*time.Second),
-			// A redirect is reported, not followed (SPEC C26): Go would resend the POST as a GET without its body
-			// after a 301, 302, or 303, and a 200 to that GET would count as delivered.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		wake:    make(chan struct{}, 1),
-		flushes: make(chan chan struct{}),
-		closing: make(chan struct{}),
-		done:    make(chan struct{}),
+		timeout:         orDefault(config.Timeout, 10*time.Second),
+		wake:            make(chan struct{}, 1),
+		flushes:         make(chan chan struct{}),
+		closing:         make(chan struct{}),
+		done:            make(chan struct{}),
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	go c.run()
