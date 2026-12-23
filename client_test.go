@@ -3,6 +3,7 @@ package vexo
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -207,7 +208,8 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 		t.Errorf("defaults = %v, want %v", got, want)
 	}
 
-	c2, err := New("key", Config{Host: "http://localhost:8080/", FlushAt: 1000, MaxRetries: -1, FlushInterval: -1})
+	// Whitespace around Host, as a .env file can leave it, is removed with the trailing slash.
+	c2, err := New("key", Config{Host: " http://localhost:8080/ \n", FlushAt: 1000, MaxRetries: -1, FlushInterval: -1})
 	must(t, err)
 	defer c2.Close(context.Background())
 	if c2.url != "http://localhost:8080/v1/batch" || c2.flushAt != maxBatchSize || c2.maxRetries != 0 || c2.flushInterval != 0 {
@@ -220,6 +222,12 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://"} {
 		if _, err := New("key", Config{Host: host}); err == nil {
 			t.Errorf("New accepted the Host %q", host)
+		}
+	}
+	// Its error doesn't repeat a password, whether or not url.Parse can read the Host.
+	for _, host := range []string{"ftp://user:secret@api.vexo.co", "https://user:secret@api.vexo.co:99x"} {
+		if _, err := New("key", Config{Host: host}); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("New(%q) = %v, want an error without the password", host, err)
 		}
 	}
 }
@@ -702,6 +710,34 @@ func TestNamesAnHTTPSHostThatAnswersPlainHTTP(t *testing.T) {
 	got := errs.vexoErrors(t)
 	if len(got) != 1 || !errors.Is(got[0], http.ErrSchemeMismatch) {
 		t.Errorf("errors = %v, want one that wraps http.ErrSchemeMismatch", got)
+	}
+}
+
+func TestDoesNotNameTheSchemeForATLSFailureThatIsNotPlainHTTP(t *testing.T) {
+	// A server that answers the TLS handshake with something other than HTTP is a failed handshake, as http.Client
+	// reports it, not an https Host that answers plain HTTP.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Write([]byte("SSH-2.0-x\r\n"))
+			conn.Close()
+		}
+	}()
+	c, errs := newClient(t, "https://"+listener.Addr().String(), Config{MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	var record tls.RecordHeaderError
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || errors.Is(got[0], http.ErrSchemeMismatch) || !errors.As(got[0], &record) {
+		t.Errorf("errors = %v, want one that wraps a tls.RecordHeaderError, not http.ErrSchemeMismatch", got)
 	}
 }
 

@@ -119,7 +119,7 @@ Returns a client and starts its goroutine. It returns an error when `apiKey` is 
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `Host` | `https://api.vexo.co` | API base URL. A user name and password in it are sent as Basic auth, for a proxy that asks for one. With a port past 65535, each batch is reported to `OnError` without being sent. |
+| `Host` | `https://api.vexo.co` | API base URL. Whitespace around it is removed. A user name and password in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to `OnError` without being sent. |
 | `FlushAt` | `100` | Send a batch when this many messages are queued (up to 500). |
 | `FlushInterval` | `10 * time.Second` | Send whatever is queued this often. A negative value turns the timer off (a zero value selects the default), so messages go out only on `FlushAt`, `Flush`, and `Close`. |
 | `MaxRetries` | `3` | Retries for network errors, `429`, and `5xx` responses. A negative value disables retries. |
@@ -169,7 +169,7 @@ Problems that happen later, on the client's goroutine, go to `OnError`, usually 
 - A message the API dropped (for example, properties over 64 KB) arrives in `Dropped`, a list of messages, each with the API's `Reason`. Messages the API reports as `failed` are retried, and reported the same way if they still fail.
 - Messages still queued at the shutdown deadline arrive as one error with `Batch`.
 
-`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it.
+`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it. A panic in `OnError` crashes your program, as a panic in any goroutine does: recover inside it if it can panic (SPEC C21).
 
 Every message carries a `messageId`, so a retried batch is stored once.
 

@@ -41,8 +41,8 @@ var (
 // retries and a negative FlushInterval turns the interval timer off; any other negative field selects
 // its default.
 type Config struct {
-	// Host is the API base URL. Default: https://api.vexo.co. A user name and password in it are sent as Basic auth,
-	// for a proxy that asks for one. With a port past 65535, each batch is reported to OnError without being sent.
+	// Host is the API base URL. Default: https://api.vexo.co. Whitespace around it is removed. A user name and password
+	// in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to OnError without being sent.
 	Host string
 	// FlushAt sends a batch when this many messages are queued, up to 500. Default: 100.
 	FlushAt int
@@ -147,11 +147,15 @@ func New(apiKey string, config Config) (*Client, error) {
 	}
 	host := defaultHost
 	if config.Host != "" {
-		host = strings.TrimRight(config.Host, "/")
+		host = strings.TrimRight(strings.TrimSpace(config.Host), "/") // whitespace, as a .env file can leave (SPEC W3)
 	}
 	u, err := url.Parse(host)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", config.Host)
+	if err != nil {
+		// Not repeated: it could hold a password that url.Parse didn't get far enough to find.
+		return nil, errors.New("vexo: Host must be an http or https URL")
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", u.Redacted())
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)
 	if config.MaxRetries < 0 {
