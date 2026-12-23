@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +131,9 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// Host's port is past 65535. New accepts it, as it always has, and send reports each batch (SPEC W3).
+	badPort bool
+
 	// Set when a batch uses up its retries: later batches get one attempt until a request succeeds.
 	// Only the worker goroutine reads and writes it.
 	circuitOpen bool
@@ -144,7 +148,8 @@ func New(apiKey string, config Config) (*Client, error) {
 	if config.Host != "" {
 		host = strings.TrimRight(config.Host, "/")
 	}
-	if u, err := url.Parse(host); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	u, err := url.Parse(host)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", config.Host)
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)
@@ -162,6 +167,7 @@ func New(apiKey string, config Config) (*Client, error) {
 	c := &Client{
 		apiKey:          apiKey,
 		url:             host + "/v1/batch",
+		badPort:         !validPort(u.Port()),
 		flushAt:         min(orDefault(config.FlushAt, 100), maxBatchSize),
 		flushInterval:   flushInterval,
 		maxRetries:      maxRetries,
@@ -387,4 +393,10 @@ func orDefault[T int | time.Duration](value, def T) T {
 		return def
 	}
 	return value
+}
+
+// validPort reports whether port, as url.URL.Port returns it, is empty or a number from 0 to 65535.
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return port == "" || err == nil && n <= 65535
 }

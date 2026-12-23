@@ -102,9 +102,8 @@ func (c *Client) dropQueue() {
 // backoff (or the API's Retry-After); the messages the API reports as failed are sent again the
 // same way. Dropped messages are reported, not retried.
 func (c *Client) send(batch []json.RawMessage) *Error {
-	// New accepts any port of digits, as url.Parse does, and an error from New could stop an app from starting. Past
-	// 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
-	if u, err := url.Parse(c.url); err == nil && !validPort(u.Port()) {
+	// Past 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
+	if c.badPort {
 		return &Error{msg: "vexo: batch not sent: Host must be an http or https URL with a port from 0 to 65535; check the Host setting", Batch: batch}
 	}
 	maxRetries := c.maxRetries
@@ -284,10 +283,4 @@ func retryAfter(header string, now time.Time) (time.Duration, bool) {
 		return min(max(at.Sub(now), 0), maxRetryAfter), true
 	}
 	return 0, false
-}
-
-// validPort reports whether port, as url.URL.Port returns it, is empty or a number from 0 to 65535.
-func validPort(port string) bool {
-	n, err := strconv.Atoi(port)
-	return port == "" || err == nil && n <= 65535
 }
