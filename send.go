@@ -107,18 +107,16 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		resp, body, err := c.post(batch)
 		last := attempt >= maxRetries || c.ctx.Err() != nil
 		wait := backoff(attempt)
+		var failure *Error // what this attempt failed with, when it failed as a whole
 		switch {
 		// A 2xx whose body breaks off counts as a network error: its lists of dropped and failed messages are
 		// lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
 		case resp == nil || err != nil && resp.StatusCode/100 == 2:
-			if last {
-				c.circuitOpen = true
-				msg := "vexo: batch not sent: "
-				if resp != nil {
-					msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
-				}
-				return &Error{msg: msg + err.Error(), Batch: batch, Err: err}
+			msg := "vexo: batch not sent: "
+			if resp != nil {
+				msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
 			}
+			failure = &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 		case resp.StatusCode/100 == 2:
 			c.circuitOpen = false
 			var result struct {
@@ -140,15 +138,16 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			batch = failed
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-			if last {
-				c.circuitOpen = true
-				return rejected(resp.StatusCode, body, err, batch)
-			}
+			failure = rejected(resp.StatusCode, body, err, batch)
 			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 				wait = d
 			}
 		default:
 			return rejected(resp.StatusCode, body, err, batch)
+		}
+		if failure != nil && last {
+			c.circuitOpen = true
+			return failure
 		}
 		c.sleep(wait)
 	}
