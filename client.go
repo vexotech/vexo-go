@@ -62,8 +62,9 @@ type Config struct {
 	// ShutdownTimeout bounds how long Close keeps sending. Default: 10s.
 	ShutdownTimeout time.Duration
 	// OnError receives send failures and the messages the API dropped, usually as an *Error. It
-	// runs on the client's goroutine: return quickly and don't call Flush or Close from it.
-	// Default: log.Print.
+	// runs on the client's goroutine: return quickly and don't call Flush or Close from it. A panic
+	// in it crashes your program, as a panic in any goroutine does: recover inside it if it can
+	// panic. Default: log.Print.
 	OnError func(error)
 }
 
@@ -150,13 +151,10 @@ func New(apiKey string, config Config) (*Client, error) {
 	if config.Host != "" {
 		host = strings.TrimRight(strings.TrimSpace(config.Host), "/") // whitespace, as a .env file can leave (SPEC W3)
 	}
+	// The error doesn't repeat Host: it can hold a password that url.Parse doesn't find, as in user:secret@host.
 	u, err := url.Parse(host)
-	if err != nil {
-		// Not repeated: it could hold a password that url.Parse didn't get far enough to find.
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, errors.New("vexo: Host must be an http or https URL")
-	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", u.Redacted())
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)
 	if config.MaxRetries < 0 {

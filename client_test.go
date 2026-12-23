@@ -225,7 +225,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 		}
 	}
 	// Its error doesn't repeat a password, whether or not url.Parse can read the Host.
-	for _, host := range []string{"ftp://user:secret@api.vexo.co", "https://user:secret@api.vexo.co:99x"} {
+	for _, host := range []string{"ftp://user:secret@api.vexo.co", "https://user:secret@api.vexo.co:99x", "user:secret@api.vexo.co"} {
 		if _, err := New("key", Config{Host: host}); err == nil || strings.Contains(err.Error(), "secret") {
 			t.Errorf("New(%q) = %v, want an error without the password", host, err)
 		}
