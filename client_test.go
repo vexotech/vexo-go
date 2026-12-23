@@ -541,8 +541,9 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 		t.Errorf("got %d requests, want 1", n)
 	}
 	got := errs.vexoErrors(t)
-	if len(got) != 1 || got[0].Status != 401 || len(got[0].Batch) != 1 {
-		t.Errorf("errors = %v, want one with status 401 and the batch", got)
+	want := `vexo: batch rejected with HTTP 401: {"success":false,"message":"Permission denied"}`
+	if len(got) != 1 || got[0].Status != 401 || len(got[0].Batch) != 1 || got[0].Error() != want {
+		t.Errorf("errors = %v, want one with status 401, the batch, and %q", got, want)
 	}
 }
 
@@ -611,6 +612,43 @@ func TestTimesOutARequestAtTimeout(t *testing.T) {
 		!strings.HasPrefix(got[0].Error(), prefix) {
 		t.Errorf("errors = %v, want one without a status that starts with %q and wraps context.DeadlineExceeded",
 			got, prefix)
+	}
+}
+
+func TestTimesOutABodyReadAtTimeout(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		io.WriteString(w, `{"success":`)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // the rest of the body never comes; wait until the client gives up
+	}))
+	t.Cleanup(api.Close)
+	c, errs := newClient(t, api.URL, Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "slow"}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, c.Flush(ctx))
+
+	got := errs.vexoErrors(t)
+	prefix := "vexo: batch sent, but its HTTP 200 response broke off: "
+	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
+		!strings.HasPrefix(got[0].Error(), prefix) {
+		t.Errorf("errors = %v, want one without a status that starts with %q and wraps context.DeadlineExceeded",
+			got, prefix)
+	}
+}
+
+func TestNamesAnHTTPSHostThatAnswersPlainHTTP(t *testing.T) {
+	api := newFakeAPI(t)
+	c, errs := newClient(t, strings.Replace(api.URL, "http://", "https://", 1), Config{MaxRetries: -1})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	must(t, c.Flush(context.Background()))
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || !errors.Is(got[0], http.ErrSchemeMismatch) {
+		t.Errorf("errors = %v, want one that wraps http.ErrSchemeMismatch", got)
 	}
 }
 

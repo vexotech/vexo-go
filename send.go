@@ -3,7 +3,9 @@ package vexo
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -187,6 +189,11 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
+		// As http.Client does: an https Host that answers plain HTTP is named, not reported as a bad handshake.
+		var record tls.RecordHeaderError
+		if errors.As(err, &record) && string(record.RecordHeader[:]) == "HTTP/" {
+			err = http.ErrSchemeMismatch
+		}
 		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err}
 	}
 	defer resp.Body.Close()
