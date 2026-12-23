@@ -647,6 +647,59 @@ func TestDoesNotFollowARedirectAndReportsItWithoutChangingTheCircuit(t *testing.
 	}
 }
 
+func TestReportsA2xxWhoseBodyIsNotTheAPIsWithoutChangingTheCircuit(t *testing.T) {
+	// A proxy's or a web server's page may have passed the batch on: it's reported, not retried, and the circuit is
+	// left as it is (SPEC C27). The API's every answer is a JSON object with a success key.
+	const want = "vexo: batch sent, but the HTTP 200 response isn't the Vexo API's; check the host setting"
+	for name, body := range map[string]string{"HTML": "<html>ok</html>", "array": "[]", "null": "null",
+		"no success key": `{"data":{}}`, "not UTF-8": "\xff"} {
+		t.Run(name, func(t *testing.T) {
+			retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+			page := apiResponse{status: 200, body: body}
+			api := newFakeAPI(t, page, retry, retry, page, retry, apiResponse{status: 204})
+			c, errs := newClient(t, api.URL, Config{MaxRetries: 1})
+
+			for _, event := range []string{"page", "next", "again", "last", "empty"} {
+				must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+				must(t, c.Flush(context.Background()))
+			}
+
+			// The page isn't retried. It doesn't open the circuit: "next" still gets its retry, and uses it up. Nor
+			// does it close the circuit "next" opened: "last" gets a single attempt. A 204 counts as delivered.
+			if got := api.events(); fmt.Sprint(got) != "[page next next again last empty]" {
+				t.Errorf("POSTs = %v, want [page next next again last empty]", got)
+			}
+			got := errs.vexoErrors(t)
+			if len(got) != 4 || got[1].Status != 500 || got[3].Status != 500 {
+				t.Fatalf("errors = %v, want the page, the 500, the page, the 500", got)
+			}
+			for _, e := range []*Error{got[0], got[2]} {
+				if e.Status != 200 || len(e.Batch) != 1 || e.Error() != want {
+					t.Errorf("error = %v, want status 200, the batch, and %q", e, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTrimsWhitespaceAroundTheAPIKey(t *testing.T) {
+	// A key read from a file ends in a newline, which net/http refuses in a header: every batch failed as a network
+	// error, retried, and opened the circuit.
+	api := newFakeAPI(t)
+	errs := &recorder{}
+	c, err := New("test-key\n", Config{Host: api.URL, FlushInterval: time.Minute, OnError: errs.add})
+	must(t, err)
+	t.Cleanup(func() { c.Close(context.Background()) })
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 1 || requests[0].header.Get("X-Api-Key") != "test-key" || len(errs.all()) != 0 {
+		t.Errorf("%d request(s), errors = %v, want one request with the key trimmed", len(requests), errs.all())
+	}
+}
+
 func TestTimesOutARequestAtTimeout(t *testing.T) {
 	api := newFakeAPI(t)
 	c, errs := newClient(t, api.URL, Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
@@ -915,8 +968,9 @@ func TestReportsTheMessagesTheAPIDropped(t *testing.T) {
 	}
 }
 
-func TestCountsAn2xxBodyItCannotReadAsSuccess(t *testing.T) {
-	api := newFakeAPI(t, apiResponse{status: 200, body: "OK"})
+func TestCountsAnEnvelopeWhoseDataIsNotAnObjectAsDelivered(t *testing.T) {
+	// SPEC W6: nothing dropped or failed. A body that isn't the envelope at all is reported (SPEC C27).
+	api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"data":"OK"}`})
 	c, errs := newClient(t, api.URL, Config{})
 
 	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))

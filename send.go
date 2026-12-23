@@ -20,7 +20,8 @@ const (
 	maxBackoff    = 30 * time.Second
 	maxRetryAfter = 60 * time.Second
 
-	// The hint in the OnError messages for a redirect and for a port past 65535, the same in every Vexo SDK.
+	// The hint in the OnError messages for a redirect, a 2xx that isn't the API's, and a port past 65535, the same in
+	// every Vexo SDK.
 	checkHost = "check the host setting"
 )
 
@@ -129,18 +130,23 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			failure = &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 		case resp.StatusCode/100 == 2:
-			c.circuitOpen = false
 			var envelope struct {
-				Data json.RawMessage `json:"data"`
+				Success json.RawMessage `json:"success"`
+				Data    json.RawMessage `json:"data"`
 			}
+			// The API's every answer is a JSON object with a success key. Any other body (a proxy's or a web
+			// server's page, say) came from something else, which may have passed the batch on: it's reported, not
+			// retried, and the circuit is left as it is (SPEC C27). An empty body (a 204, say) counts as delivered.
+			if len(body) > 0 && (json.Unmarshal(body, &envelope) != nil || envelope.Success == nil) {
+				return &Error{msg: fmt.Sprintf("vexo: batch sent, but the HTTP %d response isn't the Vexo API's; %s",
+					resp.StatusCode, checkHost), Status: resp.StatusCode, Batch: batch}
+			}
+			c.circuitOpen = false
 			var result struct {
 				Dropped []messageResult `json:"dropped"`
 				Failed  []messageResult `json:"failed"`
 			}
-			// A 2xx body that isn't the API's envelope, or whose data isn't an object, counts as nothing dropped or
-			// failed.
-			_ = json.Unmarshal(body, &envelope)
-			_ = json.Unmarshal(envelope.Data, &result)
+			_ = json.Unmarshal(envelope.Data, &result) // a data that isn't an object: nothing dropped or failed
 			c.report(batch, result.Dropped, "the server dropped")
 			failed := pick(batch, result.Failed)
 			if len(failed) == 0 {

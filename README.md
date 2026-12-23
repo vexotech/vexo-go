@@ -115,7 +115,7 @@ Cloud Run with request-based billing gives your container CPU only while it hand
 
 ### `vexo.New(apiKey string, config vexo.Config) (*vexo.Client, error)`
 
-Returns a client and starts its goroutine. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL. A zero field of `Config` selects its default.
+Returns a client and starts its goroutine. Whitespace around `apiKey`, such as the newline at the end of a key read from a file, is removed. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL. A zero field of `Config` selects its default.
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -165,7 +165,7 @@ Values are sent in the form every Vexo SDK uses. A `time.Time` is sent as an ISO
 
 Problems that happen later, on the client's goroutine, go to `OnError`, usually as a `*vexo.Error`:
 
-- A batch that still fails after the retries, or that the API rejects with a `3xx` or `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. The client never follows a redirect, which could resend the batch as a `GET` without its body or to another address: a `3xx` isn't retried, and its message says to check the host setting. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
+- A batch that still fails after the retries, or that the API rejects with a `3xx` or `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. The client never follows a redirect, which could resend the batch as a `GET` without its body or to another address: a `3xx` isn't retried, and its message says to check the host setting. A `2xx` whose body isn't the Vexo API's answer (a proxy's or web server's page, say) is reported the same way, with its `Status`, and isn't retried, since the batch may have arrived; a `2xx` with an empty body counts as delivered. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
 - A message the API dropped (for example, properties over 64 KB) arrives in `Dropped`, a list of messages, each with the API's `Reason`. Messages the API reports as `failed` are retried, and reported the same way if they still fail. If `Close`'s deadline ends the wait before their resend, they arrive in `Batch` as not sent.
 - Messages still queued at the shutdown deadline arrive as one error with `Batch`.
 

@@ -172,7 +172,7 @@ func New(apiKey string, config Config) (*Client, error) {
 		onError = func(err error) { log.Print(err) }
 	}
 	c := &Client{
-		apiKey:          apiKey,
+		apiKey:          strings.TrimSpace(apiKey), // a key read from a file ends in a newline
 		url:             host + "/v1/batch",
 		badPort:         !validPort(u.Port()),
 		flushAt:         min(orDefault(config.FlushAt, 100), maxBatchSize),
