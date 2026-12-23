@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -160,10 +161,13 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			return failure
 		}
 		c.sleep(wait)
-		// The shutdown deadline ended the wait after a failure: report that failure (SPEC C17), not the cancelled
-		// request that would follow. A resend of failed messages goes on, and is reported as not sent.
-		if failure != nil && c.ctx.Err() != nil {
-			return failure
+		// The shutdown deadline ended the wait: report the failure before it (SPEC C17), or, before a resend of
+		// failed messages, the deadline, not the cancelled request that would follow.
+		if c.ctx.Err() != nil {
+			if failure != nil {
+				return failure
+			}
+			return &Error{msg: "vexo: shutdown deadline reached before the batch was sent", Batch: batch}
 		}
 	}
 }
@@ -206,6 +210,13 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 			err = http.ErrSchemeMismatch
 		}
 		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err}
+	}
+	// As http.Client does, for a RoundTripper (a test mock, say) that breaks its contract.
+	if resp == nil {
+		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: errors.New("the transport returned no response")}
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)

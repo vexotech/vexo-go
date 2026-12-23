@@ -217,6 +217,16 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 		t.Errorf("url, flushAt, maxRetries, flushInterval = %q, %d, %d, %v", c2.url, c2.flushAt, c2.maxRetries, c2.flushInterval)
 	}
 
+	// Whitespace and slashes at the end, in any mix, and a Host that's empty once they're removed selects the default.
+	for host, want := range map[string]string{"http://localhost:8080 /": "http://localhost:8080/v1/batch",
+		" \n": defaultHost + "/v1/batch"} {
+		c3, err := New("key", Config{Host: host})
+		must(t, err)
+		c3.Close(context.Background())
+		if c3.url != want {
+			t.Errorf("New(Host: %q).url = %q, want %q", host, c3.url, want)
+		}
+	}
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
@@ -1102,6 +1112,36 @@ func TestSendsToThisMachineWhenHostHasAPortButNoHostName(t *testing.T) {
 	}
 }
 
+// A RoundTripper that breaks the contract as a test mock might: http.Client copes, so the client must too.
+type sloppyTransport struct{ resp *http.Response }
+
+func (s sloppyTransport) RoundTrip(*http.Request) (*http.Response, error) { return s.resp, nil }
+
+func TestCopesWithATransportThatLeavesBodyOrResponseNil(t *testing.T) {
+	saved := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	for _, tc := range []struct {
+		name   string
+		resp   *http.Response
+		errors int
+	}{
+		{"nil Body", &http.Response{StatusCode: 200, Header: http.Header{}}, 0}, // delivered, as on main
+		{"nil response", nil, 1}, // a network error
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			http.DefaultTransport = sloppyTransport{tc.resp} // no request leaves the process
+			c, errs := newClient(t, "http://127.0.0.1:9", Config{MaxRetries: -1})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+			must(t, c.Flush(context.Background()))
+
+			if got := errs.vexoErrors(t); len(got) != tc.errors {
+				t.Errorf("errors = %v, want %d", got, tc.errors)
+			}
+		})
+	}
+}
+
 func TestCloseReportsAResendOfFailedMessagesAsNotSentWhenItsDeadlineEndsTheWait(t *testing.T) {
 	// The API didn't store the message, so the deadline ends the wait before its resend and reports it as not sent.
 	api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],` +
@@ -1114,8 +1154,9 @@ func TestCloseReportsAResendOfFailedMessagesAsNotSentWhenItsDeadlineEndsTheWait(
 	}
 
 	got := errs.vexoErrors(t)
-	if len(api.snapshot()) != 1 || len(got) != 1 || len(got[0].Batch) != 1 ||
-		!strings.HasPrefix(got[0].Error(), "vexo: batch not sent: ") || !errors.Is(got[0], context.Canceled) {
+	// The deadline, not a cancelled request that would follow (SPEC C17), as vexo-node and vexo-python report it.
+	if len(api.snapshot()) != 1 || len(got) != 1 || len(got[0].Batch) != 1 || got[0].Status != 0 ||
+		got[0].Error() != "vexo: shutdown deadline reached before the batch was sent" {
 		t.Errorf("%d request(s), errors = %v, want 1 request and the message reported as not sent", len(api.snapshot()), got)
 	}
 }
