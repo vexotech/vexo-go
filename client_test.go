@@ -549,16 +549,26 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	}
 }
 
+func TestValidPort(t *testing.T) {
+	// No port is the default Host's case: a wrong answer there would report every batch unsent.
+	for port, want := range map[string]bool{"": true, "0": true, "443": true, "65535": true, "65536": false,
+		"99999999999999999999": false} {
+		if got := validPort(port); got != want {
+			t.Errorf("validPort(%q) = %v, want %v", port, got, want)
+		}
+	}
+}
+
 func TestReportsEachBatchAtOnceWhenHostHasAPortPast65535(t *testing.T) {
-	// New accepts it, as url.Parse does, and keeps accepting it: an error from New could stop an app from starting.
-	// Sent, every request would fail as if the network were down (SPEC W3).
+	// New accepts it, as it always has: a new error from New in a patch release could stop an app that starts today
+	// (EM decision). Sent, every request would fail as if the network were down (SPEC W3).
 	c, errs := newClient(t, "http://127.0.0.1:99999", Config{MaxRetries: 1})
 	for _, event := range []string{"a", "b"} {
 		must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
 		must(t, c.Flush(context.Background()))
 	}
 	got := errs.vexoErrors(t)
-	const want = "vexo: batch not sent: Host must be an http or https URL with a port from 0 to 65535; check the Host setting"
+	const want = "vexo: batch not sent: Host's port must be a number from 0 to 65535; check the host setting"
 	if len(got) != 2 || c.circuitOpen {
 		t.Fatalf("errors = %v, circuit open = %v, want two errors and a closed circuit", got, c.circuitOpen)
 	}

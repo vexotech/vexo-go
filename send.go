@@ -101,10 +101,13 @@ func (c *Client) dropQueue() {
 // send posts one batch to /v1/batch. Network errors, 429, and 5xx are retried with exponential
 // backoff (or the API's Retry-After); the messages the API reports as failed are sent again the
 // same way. Dropped messages are reported, not retried.
+// The hint in every message about a misconfigured Host, the same in every Vexo SDK.
+const checkHost = "check the host setting"
+
 func (c *Client) send(batch []json.RawMessage) *Error {
 	// Past 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
 	if c.badPort {
-		return &Error{msg: "vexo: batch not sent: Host must be an http or https URL with a port from 0 to 65535; check the Host setting", Batch: batch}
+		return &Error{msg: "vexo: batch not sent: Host's port must be a number from 0 to 65535; " + checkHost, Batch: batch}
 	}
 	maxRetries := c.maxRetries
 	if c.circuitOpen {
@@ -240,7 +243,7 @@ func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawM
 	status := resp.StatusCode
 	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
 	if status/100 == 3 {
-		msg = fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting", status)
+		msg = fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; %s", status, checkHost)
 		if location := resp.Header.Get("Location"); location != "" {
 			msg += " (Location: " + location + ")"
 		}
