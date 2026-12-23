@@ -165,11 +165,11 @@ Values are sent in the form every Vexo SDK uses. A `time.Time` is sent as an ISO
 
 Problems that happen later, on the client's goroutine, go to `OnError`, usually as a `*vexo.Error`:
 
-- A batch that still fails after the retries, or that the API rejects with a `3xx` or `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. The client never follows a redirect, which could resend the batch as a `GET` without its body or to another address: a `3xx` isn't retried, and its message says to check `Host`. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
+- A batch that still fails after the retries, or that the API rejects with a `3xx` or `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. The client never follows a redirect, which could resend the batch as a `GET` without its body or to another address: a `3xx` isn't retried, and its message says to check the host setting. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
 - A message the API dropped (for example, properties over 64 KB) arrives in `Dropped`, a list of messages, each with the API's `Reason`. Messages the API reports as `failed` are retried, and reported the same way if they still fail.
 - Messages still queued at the shutdown deadline arrive as one error with `Batch`.
 
-`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it. A panic in `OnError` crashes your program, as a panic in any goroutine does: recover inside it if it can panic (SPEC C21).
+`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it. A panic in `OnError` crashes your program, as a panic in any goroutine does: recover inside it if it can panic.
 
 Every message carries a `messageId`, so a retried batch is stored once.
 

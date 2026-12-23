@@ -19,7 +19,7 @@ const (
 	maxBackoff    = 30 * time.Second
 	maxRetryAfter = 60 * time.Second
 
-	// The hint in every message about a misconfigured Host, the same in every Vexo SDK.
+	// The hint in every OnError message about a misconfigured Host, the same in every Vexo SDK.
 	checkHost = "check the host setting"
 )
 
@@ -104,7 +104,6 @@ func (c *Client) dropQueue() {
 // send posts one batch to /v1/batch. Network errors, 429, and 5xx are retried with exponential
 // backoff (or the API's Retry-After); the messages the API reports as failed are sent again the
 // same way. Dropped messages are reported, not retried.
-
 func (c *Client) send(batch []json.RawMessage) *Error {
 	// Past 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
 	if c.badPort {

@@ -41,8 +41,9 @@ var (
 // retries and a negative FlushInterval turns the interval timer off; any other negative field selects
 // its default.
 type Config struct {
-	// Host is the API base URL. Default: https://api.vexo.co. Whitespace around it is removed. A user name and password
-	// in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to OnError without being sent.
+	// Host is the API base URL. Default: https://api.vexo.co. Whitespace around it is removed. A user
+	// name and password in it are sent as Basic auth, for a reverse proxy in front of the API that asks
+	// for one. With a port past 65535, each batch is reported to OnError without being sent.
 	Host string
 	// FlushAt sends a batch when this many messages are queued, up to 500. Default: 100.
 	FlushAt int
