@@ -150,8 +150,8 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			return failure
 		}
 		c.sleep(wait)
-		// The shutdown deadline ended the wait: no attempt starts after it, and the report is what this attempt
-		// failed with (SPEC C17), not the cancelled request that would follow.
+		// The shutdown deadline ended the wait after a failure: report that failure (SPEC C17), not the cancelled
+		// request that would follow. A resend of failed messages goes on, and is reported as not sent.
 		if failure != nil && c.ctx.Err() != nil {
 			return failure
 		}

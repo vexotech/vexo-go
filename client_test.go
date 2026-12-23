@@ -837,9 +837,6 @@ func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.
 		{"429", apiResponse{status: 429, header: map[string]string{"Retry-After": "30"}}, 429, "vexo: batch rejected with HTTP 429: ", nil},
 		// The deadline comes before the backoff (at least 500 ms) ends.
 		{"cut-off 200", apiResponse{status: 200, breakOff: true}, 0, "vexo: batch sent, but its HTTP 200 response broke off: ", io.ErrUnexpectedEOF},
-		// The API didn't store the message, so the deadline ends the resend and reports it.
-		{"failed", apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],` +
-			`"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`}, 0, "vexo: batch not sent: ", context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPI(t, tc.response)
@@ -860,6 +857,24 @@ func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.
 				t.Errorf("error = %v, want it to wrap %v", got[0], tc.cause)
 			}
 		})
+	}
+}
+
+func TestCloseReportsAResendOfFailedMessagesAsNotSentWhenItsDeadlineEndsTheWait(t *testing.T) {
+	// The API didn't store the message, so the deadline ends the wait before its resend and reports it as not sent.
+	api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],` +
+		`"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`})
+	c, errs := newClient(t, api.URL, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+	}
+
+	got := errs.vexoErrors(t)
+	if len(api.snapshot()) != 1 || len(got) != 1 || len(got[0].Batch) != 1 ||
+		!strings.HasPrefix(got[0].Error(), "vexo: batch not sent: ") || !errors.Is(got[0], context.Canceled) {
+		t.Errorf("%d request(s), errors = %v, want 1 request and the message reported as not sent", len(api.snapshot()), got)
 	}
 }
 

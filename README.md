@@ -59,7 +59,7 @@ Copy your app's API key from the app's [settings](https://docs.vexo.co/settings/
 
 ## Shut down
 
-Go has no exit hook, so call `Close` before your program exits; otherwise, the messages still queued are lost. `Close` sends everything queued and stops the client's goroutine. It gives up at `ShutdownTimeout` (10 seconds by default) or when its context is done, whichever comes first: it aborts the request in flight, reports what's still queued to `OnError`, and returns the context error. When the deadline ends the wait before a retry, the batch is reported with what its last attempt got, such as a `429` or `5xx` status.
+Go has no exit hook, so call `Close` before your program exits; otherwise, the messages still queued are lost. `Close` sends everything queued and stops the client's goroutine. It gives up at `ShutdownTimeout` (10 seconds by default) or when its context is done, whichever comes first: it aborts the request in flight, reports what's still queued to `OnError`, and returns the context error. When the deadline ends the wait after a network error, a `429`, or a `5xx`, the batch is reported with what that attempt got, such as its status.
 
 A server that stops on a signal closes the client after it stops serving:
 
