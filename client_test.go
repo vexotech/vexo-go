@@ -1145,15 +1145,16 @@ func TestCopesWithATransportThatLeavesBodyOrResponseNil(t *testing.T) {
 	saved := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = saved })
 	for _, tc := range []struct {
-		name   string
-		resp   *http.Response
-		errors int
+		name      string
+		transport http.RoundTripper
+		errors    int
 	}{
-		{"nil Body", &http.Response{StatusCode: 200, Header: http.Header{}}, 0}, // delivered, as on main
-		{"nil response", nil, 1}, // a network error
+		{"nil Body", sloppyTransport{&http.Response{StatusCode: 200, Header: http.Header{}}}, 0}, // delivered, as on main
+		{"nil response", sloppyTransport{nil}, 1},                                                // a network error
+		{"nil DefaultTransport", nil, 1},                                                         // as a test suite sets it to block the network; reported, as on main
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			http.DefaultTransport = sloppyTransport{tc.resp} // no request leaves the process
+			http.DefaultTransport = tc.transport // no request leaves the process
 			c, errs := newClient(t, "http://127.0.0.1:9", Config{MaxRetries: -1})
 
 			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))

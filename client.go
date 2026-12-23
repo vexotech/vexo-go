@@ -148,8 +148,8 @@ func New(apiKey string, config Config) (*Client, error) {
 	if apiKey == "" {
 		return nil, errors.New("vexo: an API key is required")
 	}
-	// Whitespace and slashes at the end, in any mix, as a .env file can leave them; a Host that's empty once they're
-	// removed selects the default (SPEC W3).
+	// ASCII whitespace and slashes at the end, in any mix, as a .env file can leave them; a Host that's empty once
+	// they're removed selects the default (SPEC W3).
 	host := strings.TrimRight(strings.TrimSpace(config.Host), "/ \t\n\v\f\r")
 	if host == "" {
 		host = defaultHost

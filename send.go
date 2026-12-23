@@ -202,7 +202,12 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	// A redirect is reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body
 	// after a 301, 302, or 303, and a 200 to that GET would count as delivered. The transport alone never follows
 	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	transport := http.DefaultTransport
+	if transport == nil { // as http.Client reports it
+		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(),
+			Err: errors.New("http: no Client.Transport or DefaultTransport")}
+	}
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		// As http.Client does: an https Host that answers plain HTTP is named, not reported as a bad handshake. Only
 		// the error itself, not one wrapped by a proxy's CONNECT, which is about the proxy.
@@ -213,7 +218,8 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	// As http.Client does, for a RoundTripper (a test mock, say) that breaks its contract.
 	if resp == nil {
-		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: errors.New("the transport returned no response")}
+		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(),
+			Err: errors.New("the transport returned no response")}
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
