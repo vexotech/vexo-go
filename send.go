@@ -130,21 +130,24 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			failure = &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 		case resp.StatusCode/100 == 2:
 			c.circuitOpen = false
-			var result struct {
-				Data struct {
-					Dropped []messageResult `json:"dropped"`
-					Failed  []messageResult `json:"failed"`
-				} `json:"data"`
+			var envelope struct {
+				Data json.RawMessage `json:"data"`
 			}
-			// A 2xx body that isn't the API's envelope counts as nothing dropped or failed.
-			_ = json.Unmarshal(body, &result)
-			c.report(batch, result.Data.Dropped, "the server dropped")
-			failed := pick(batch, result.Data.Failed)
+			var result struct {
+				Dropped []messageResult `json:"dropped"`
+				Failed  []messageResult `json:"failed"`
+			}
+			// A 2xx body that isn't the API's envelope, or whose data isn't an object, counts as nothing dropped or
+			// failed.
+			_ = json.Unmarshal(body, &envelope)
+			_ = json.Unmarshal(envelope.Data, &result)
+			c.report(batch, result.Dropped, "the server dropped")
+			failed := pick(batch, result.Failed)
 			if len(failed) == 0 {
 				return nil
 			}
 			if last {
-				c.report(batch, result.Data.Failed, "the server could not store")
+				c.report(batch, result.Failed, "the server could not store")
 				return nil
 			}
 			batch = failed
