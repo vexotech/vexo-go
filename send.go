@@ -196,6 +196,14 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 
 	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
+	// A request that its own timeout ended says so, as http.Client's message does. The shutdown deadline cancels c.ctx,
+	// which ends ctx with context.Canceled instead.
+	timedOut := func(err error) error {
+		if err != nil && ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("%w (Timeout exceeded)", err)
+		}
+		return err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, &payload)
 	if err != nil {
 		return nil, nil, err
@@ -223,9 +231,10 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 		if record, ok := err.(tls.RecordHeaderError); ok && string(record.RecordHeader[:]) == "HTTP/" {
 			err = http.ErrSchemeMismatch
 		}
-		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err}
+		return nil, nil, timedOut(&url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err})
 	}
-	// As http.Client does, for a RoundTripper (a test mock, say) that breaks its contract.
+	// For a RoundTripper (a test mock, say) that breaks its contract: no response is an error, as with http.Client,
+	// and a nil Body reads as empty.
 	if resp == nil {
 		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(),
 			Err: errors.New("the transport returned no response")}
@@ -235,7 +244,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	return resp, body, err
+	return resp, body, timedOut(err)
 }
 
 // report sends the messages listed in an API response's dropped or failed list to OnError.

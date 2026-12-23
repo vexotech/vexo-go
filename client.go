@@ -41,8 +41,8 @@ var (
 // retries and a negative FlushInterval turns the interval timer off; any other negative field selects
 // its default.
 type Config struct {
-	// Host is the API base URL. Default: https://api.vexo.co. Whitespace around it, and slashes at its
-	// end, are removed; one that's empty then selects the default. A user name and password in it are
+	// Host is the API base URL. Default: https://api.vexo.co. One that's empty or only whitespace selects
+	// the default; any other loses whitespace around it and slashes at its end. A user name and password in it are
 	// sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past
 	// 65535, each batch is reported to OnError without being sent.
 	Host string
@@ -148,12 +148,13 @@ func New(apiKey string, config Config) (*Client, error) {
 	if apiKey == "" {
 		return nil, errors.New("vexo: an API key is required")
 	}
-	// ASCII whitespace and slashes at the end, in any mix, as a .env file can leave them; a Host that's empty once
-	// they're removed selects the default (SPEC W3).
-	host := strings.TrimRight(strings.TrimSpace(config.Host), "/ \t\n\v\f\r")
+	// A Host that's empty or only ASCII whitespace selects the default. Any other loses ASCII whitespace around it and
+	// slashes at its end, in any mix, as a .env file can leave them (SPEC W3): one of only slashes isn't a URL.
+	host := strings.TrimSpace(config.Host)
 	if host == "" {
 		host = defaultHost
 	}
+	host = strings.TrimRight(host, "/ \t\n\v\f\r")
 	// The error doesn't repeat Host: it can hold a password that url.Parse doesn't find, as in user:secret@host.
 	u, err := url.Parse(host)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {

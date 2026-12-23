@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"regexp"
 	"runtime"
 	"strings"
@@ -230,7 +231,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
-	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://"} {
+	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://", "/", " / "} {
 		if _, err := New("key", Config{Host: host}); err == nil {
 			t.Errorf("New accepted the Host %q", host)
 		}
@@ -712,10 +713,12 @@ func TestTimesOutARequestAtTimeout(t *testing.T) {
 
 	got := errs.vexoErrors(t)
 	prefix := fmt.Sprintf("vexo: batch not sent: Post %q: ", api.URL+"/v1/batch")
+	var urlErr *url.Error
 	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
-		!strings.HasPrefix(got[0].Error(), prefix) {
-		t.Errorf("errors = %v, want one without a status that starts with %q and wraps context.DeadlineExceeded",
-			got, prefix)
+		!errors.As(got[0], &urlErr) || !urlErr.Timeout() ||
+		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
+		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
+			"and wraps a url.Error that is a timeout", got, prefix)
 	}
 }
 
@@ -737,9 +740,9 @@ func TestTimesOutABodyReadAtTimeout(t *testing.T) {
 	got := errs.vexoErrors(t)
 	prefix := "vexo: batch sent, but its HTTP 200 response broke off: "
 	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
-		!strings.HasPrefix(got[0].Error(), prefix) {
-		t.Errorf("errors = %v, want one without a status that starts with %q and wraps context.DeadlineExceeded",
-			got, prefix)
+		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
+		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
+			"and wraps context.DeadlineExceeded", got, prefix)
 	}
 }
 

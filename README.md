@@ -119,7 +119,7 @@ Returns a client and starts its goroutine. Whitespace around `apiKey`, such as t
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `Host` | `https://api.vexo.co` | API base URL. Whitespace around it, and slashes at its end, are removed; one that's empty then selects the default. A user name and password in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to `OnError` without being sent. |
+| `Host` | `https://api.vexo.co` | API base URL. One that's empty or only whitespace selects the default; any other loses whitespace around it and slashes at its end. A user name and password in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to `OnError` without being sent. |
 | `FlushAt` | `100` | Send a batch when this many messages are queued (up to 500). |
 | `FlushInterval` | `10 * time.Second` | Send whatever is queued this often. A negative value turns the timer off (a zero value selects the default), so messages go out only on `FlushAt`, `Flush`, and `Close`. |
 | `MaxRetries` | `3` | Retries for network errors, `429`, and `5xx` responses. A negative value disables retries. |
