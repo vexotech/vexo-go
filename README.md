@@ -59,7 +59,7 @@ Copy your app's API key from the app's [settings](https://docs.vexo.co/settings/
 
 ## Shut down
 
-Go has no exit hook, so call `Close` before your program exits; otherwise, the messages still queued are lost. `Close` sends everything queued and stops the client's goroutine. It gives up at `ShutdownTimeout` (10 seconds by default) or when its context is done, whichever comes first: it aborts the request in flight, reports what's still queued to `OnError`, and returns the context error.
+Go has no exit hook, so call `Close` before your program exits; otherwise, the messages still queued are lost. `Close` sends everything queued and stops the client's goroutine. It gives up at `ShutdownTimeout` (10 seconds by default) or when its context is done, whichever comes first: it aborts the request in flight, reports what's still queued to `OnError`, and returns the context error. When the deadline ends the wait after a network error, a `429`, or a `5xx`, the batch is reported with what that attempt got, such as its status.
 
 A server that stops on a signal closes the client after it stops serving:
 
@@ -115,11 +115,11 @@ Cloud Run with request-based billing gives your container CPU only while it hand
 
 ### `vexo.New(apiKey string, config vexo.Config) (*vexo.Client, error)`
 
-Returns a client and starts its goroutine. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL. A zero field of `Config` selects its default.
+Returns a client and starts its goroutine. Whitespace around `apiKey`, such as the newline at the end of a key read from a file, is removed. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL. A zero field of `Config` selects its default.
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `Host` | `https://api.vexo.co` | API base URL. |
+| `Host` | `https://api.vexo.co` | API base URL. One that's empty or only whitespace selects the default; any other loses whitespace around it and slashes at its end. A user name and password in it are sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past 65535, each batch is reported to `OnError` without being sent. |
 | `FlushAt` | `100` | Send a batch when this many messages are queued (up to 500). |
 | `FlushInterval` | `10 * time.Second` | Send whatever is queued this often. A negative value turns the timer off (a zero value selects the default), so messages go out only on `FlushAt`, `Flush`, and `Close`. |
 | `MaxRetries` | `3` | Retries for network errors, `429`, and `5xx` responses. A negative value disables retries. |
@@ -165,11 +165,11 @@ Values are sent in the form every Vexo SDK uses. A `time.Time` is sent as an ISO
 
 Problems that happen later, on the client's goroutine, go to `OnError`, usually as a `*vexo.Error`:
 
-- A batch that still fails after the retries, or that the API rejects with a `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
-- A message the API dropped (for example, properties over 64 KB) arrives in `Dropped`, a list of messages, each with the API's `Reason`. Messages the API reports as `failed` are retried, and reported the same way if they still fail.
+- A batch that still fails after the retries, or that the API rejects with a `3xx` or `4xx`, arrives with `Status` (the HTTP status, or `0` after a network error) and `Batch` (the JSON of the messages it held). A `2xx` whose body breaks off or times out counts as a network error, because its lists of dropped and failed messages are lost. Any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. The client never follows a redirect, which could resend the batch as a `GET` without its body or to another address: a `3xx` isn't retried, and its message says to check the host setting. A `2xx` whose body isn't the Vexo API's answer (a proxy's or web server's page, say) is reported the same way, with its `Status`, and isn't retried, since the batch may have arrived; a `2xx` with an empty body counts as delivered. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your program.
+- A message the API dropped (for example, properties over 64 KB) arrives in `Dropped`, a list of messages, each with the API's `Reason`. Messages the API reports as `failed` are retried, and reported the same way if they still fail. If `Close`'s deadline ends the wait before their resend, they arrive in `Batch` as not sent.
 - Messages still queued at the shutdown deadline arrive as one error with `Batch`.
 
-`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it.
+`OnError` runs on the client's goroutine: return quickly, and don't call `Flush` or `Close` from it. A panic in `OnError` crashes your program, as a panic in any goroutine does: recover inside it if it can panic.
 
 Every message carries a `messageId`, so a retried batch is stored once.
 

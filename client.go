@@ -13,8 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,7 +41,10 @@ var (
 // retries and a negative FlushInterval turns the interval timer off; any other negative field selects
 // its default.
 type Config struct {
-	// Host is the API base URL. Default: https://api.vexo.co.
+	// Host is the API base URL. Default: https://api.vexo.co. One that's empty or only whitespace selects
+	// the default; any other loses whitespace around it and slashes at its end. A user name and password in it are
+	// sent as Basic auth, for a reverse proxy in front of the API that asks for one. With a port past
+	// 65535, each batch is reported to OnError without being sent.
 	Host string
 	// FlushAt sends a batch when this many messages are queued, up to 500. Default: 100.
 	FlushAt int
@@ -60,8 +63,9 @@ type Config struct {
 	// ShutdownTimeout bounds how long Close keeps sending. Default: 10s.
 	ShutdownTimeout time.Duration
 	// OnError receives send failures and the messages the API dropped, usually as an *Error. It
-	// runs on the client's goroutine: return quickly and don't call Flush or Close from it.
-	// Default: log.Print.
+	// runs on the client's goroutine: return quickly and don't call Flush or Close from it. A panic
+	// in it crashes your program, as a panic in any goroutine does: recover inside it if it can
+	// panic. Default: log.Print.
 	OnError func(error)
 }
 
@@ -117,7 +121,7 @@ type Client struct {
 	maxQueueSize    int
 	shutdownTimeout time.Duration
 	onError         func(error)
-	http            *http.Client
+	timeout         time.Duration
 
 	mu     sync.Mutex
 	queue  []json.RawMessage
@@ -131,6 +135,9 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// Host's port is past 65535. New accepts it, as it always has, and send reports each batch (SPEC W3).
+	badPort bool
+
 	// Set when a batch uses up its retries: later batches get one attempt until a request succeeds.
 	// Only the worker goroutine reads and writes it.
 	circuitOpen bool
@@ -141,12 +148,17 @@ func New(apiKey string, config Config) (*Client, error) {
 	if apiKey == "" {
 		return nil, errors.New("vexo: an API key is required")
 	}
-	host := defaultHost
-	if config.Host != "" {
-		host = strings.TrimRight(config.Host, "/")
+	// A Host that's empty or only ASCII whitespace selects the default. Any other loses ASCII whitespace around it and
+	// slashes at its end, in any mix, as a .env file can leave them (SPEC W3): one of only slashes isn't a URL.
+	host := strings.TrimSpace(config.Host)
+	if host == "" {
+		host = defaultHost
 	}
-	if u, err := url.Parse(host); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", config.Host)
+	host = strings.TrimRight(host, "/ \t\n\v\f\r")
+	// The error doesn't repeat Host: it can hold a password that url.Parse doesn't find, as in user:secret@host.
+	u, err := url.Parse(host)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("vexo: Host must be an http or https URL")
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)
 	if config.MaxRetries < 0 {
@@ -161,15 +173,16 @@ func New(apiKey string, config Config) (*Client, error) {
 		onError = func(err error) { log.Print(err) }
 	}
 	c := &Client{
-		apiKey:          apiKey,
+		apiKey:          strings.TrimSpace(apiKey), // a key read from a file ends in a newline
 		url:             host + "/v1/batch",
+		badPort:         !validPort(u.Port()),
 		flushAt:         min(orDefault(config.FlushAt, 100), maxBatchSize),
 		flushInterval:   flushInterval,
 		maxRetries:      maxRetries,
 		maxQueueSize:    orDefault(config.MaxQueueSize, 10000),
 		shutdownTimeout: orDefault(config.ShutdownTimeout, 10*time.Second),
 		onError:         onError,
-		http:            &http.Client{Timeout: orDefault(config.Timeout, 10*time.Second)},
+		timeout:         orDefault(config.Timeout, 10*time.Second),
 		wake:            make(chan struct{}, 1),
 		flushes:         make(chan chan struct{}),
 		closing:         make(chan struct{}),
@@ -388,4 +401,10 @@ func orDefault[T int | time.Duration](value, def T) T {
 		return def
 	}
 	return value
+}
+
+// validPort reports whether port, as url.URL.Port returns it, is empty or a number from 0 to 65535.
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return port == "" || err == nil && n <= 65535
 }
