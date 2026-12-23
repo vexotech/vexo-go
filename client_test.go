@@ -826,6 +826,43 @@ func TestCloseGivesUpAtShutdownTimeoutWhenTheAPIIsUnreachable(t *testing.T) {
 	}
 }
 
+func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response apiResponse
+		status   int
+		prefix   string
+		cause    error
+	}{
+		{"429", apiResponse{status: 429, header: map[string]string{"Retry-After": "30"}}, 429, "vexo: batch rejected with HTTP 429: ", nil},
+		// The deadline comes before the backoff (at least 500 ms) ends.
+		{"cut-off 200", apiResponse{status: 200, breakOff: true}, 0, "vexo: batch sent, but its HTTP 200 response broke off: ", io.ErrUnexpectedEOF},
+		// The API didn't store the message, so the deadline ends the resend and reports it.
+		{"failed", apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],` +
+			`"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`}, 0, "vexo: batch not sent: ", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tc.response)
+			c, errs := newClient(t, api.URL, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+			if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+			}
+
+			got := errs.vexoErrors(t)
+			if len(api.snapshot()) != 1 || len(got) != 1 || got[0].Status != tc.status || len(got[0].Batch) != 1 ||
+				!strings.HasPrefix(got[0].Error(), tc.prefix) {
+				t.Fatalf("%d request(s), errors = %v, want 1 request and 1 error with status %d and the prefix %q",
+					len(api.snapshot()), got, tc.status, tc.prefix)
+			}
+			if tc.cause != nil && !errors.Is(got[0], tc.cause) {
+				t.Errorf("error = %v, want it to wrap %v", got[0], tc.cause)
+			}
+		})
+	}
+}
+
 func TestCloseHonorsItsContextDeadline(t *testing.T) {
 	api := newFakeAPI(t)
 	api.hold(t)
