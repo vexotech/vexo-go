@@ -639,6 +639,23 @@ func TestTimesOutABodyReadAtTimeout(t *testing.T) {
 	}
 }
 
+func TestKeepsAPasswordInHostOutOfErrors(t *testing.T) {
+	api := newFakeAPI(t)
+	c, errs := newClient(t, strings.Replace(api.URL, "http://", "http://user:secret@", 1),
+		Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
+	api.hold(t)
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, c.Flush(ctx))
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || strings.Contains(got[0].Error(), "secret") || !strings.Contains(got[0].Error(), "user:xxxxx@") {
+		t.Errorf("errors = %v, want one whose URL shows the password as xxxxx", got)
+	}
+}
+
 func TestNamesAnHTTPSHostThatAnswersPlainHTTP(t *testing.T) {
 	api := newFakeAPI(t)
 	c, errs := newClient(t, strings.Replace(api.URL, "http://", "https://", 1), Config{MaxRetries: -1})
