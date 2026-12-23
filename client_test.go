@@ -26,6 +26,7 @@ type fakeAPI struct {
 	requests  []apiRequest
 	responses []apiResponse
 	held      chan struct{}
+	gets      int // GET requests: a client that follows a redirect resends the POST as a GET
 }
 
 type apiRequest struct {
@@ -47,6 +48,14 @@ type apiResponse struct {
 func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
 	api := &fakeAPI{responses: responses}
 	api.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Answer a GET as if it delivered the batch, as a server that a redirect points at might.
+		if r.Method == http.MethodGet {
+			api.mu.Lock()
+			api.gets++
+			api.mu.Unlock()
+			io.WriteString(w, `{"success":true,"code":200,"data":{"accepted":1,"dropped":[],"failed":[]}}`)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var parsed struct{ Batch []map[string]any }
 		decoder := json.NewDecoder(bytes.NewReader(body))
@@ -534,6 +543,34 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	got := errs.vexoErrors(t)
 	if len(got) != 1 || got[0].Status != 401 || len(got[0].Batch) != 1 {
 		t.Errorf("errors = %v, want one with status 401 and the batch", got)
+	}
+}
+
+func TestDoesNotFollowARedirectAndReportsItWithoutOpeningTheCircuit(t *testing.T) {
+	for _, status := range []int{301, 308} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			api := newFakeAPI(t, apiResponse{status: status, header: map[string]string{"Location": "/v1/batch"}},
+				apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}})
+			c, errs := newClient(t, api.URL, Config{})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "moved"}))
+			must(t, c.Flush(context.Background()))
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "next"}))
+			must(t, c.Flush(context.Background()))
+
+			// The redirect isn't followed or retried, and "next" still gets its retry after the 500.
+			api.mu.Lock()
+			gets := api.gets
+			api.mu.Unlock()
+			if got := api.events(); fmt.Sprint(got) != "[moved next next]" || gets != 0 {
+				t.Errorf("POSTs = %v and %d GET(s), want [moved next next] and none", got, gets)
+			}
+			got := errs.vexoErrors(t)
+			want := fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting (Location: /v1/batch)", status)
+			if len(got) != 1 || got[0].Status != status || len(got[0].Batch) != 1 || got[0].Error() != want {
+				t.Errorf("errors = %v, want one with status %d, the batch, and %q", got, status, want)
+			}
+		})
 	}
 }
 

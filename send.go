@@ -217,6 +217,12 @@ func (c *Client) sleep(d time.Duration) {
 func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawMessage) *Error {
 	status := resp.StatusCode
 	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
+	if status/100 == 3 {
+		msg = fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting", status)
+		if location := resp.Header.Get("Location"); location != "" {
+			msg += " (Location: " + location + ")"
+		}
+	}
 	if bodyErr != nil {
 		msg += " (body cut off: " + bodyErr.Error() + ")"
 	}
