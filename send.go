@@ -102,6 +102,11 @@ func (c *Client) dropQueue() {
 // backoff (or the API's Retry-After); the messages the API reports as failed are sent again the
 // same way. Dropped messages are reported, not retried.
 func (c *Client) send(batch []json.RawMessage) *Error {
+	// New accepts any port of digits, as url.Parse does, and an error from New could stop an app from starting. Past
+	// 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
+	if u, err := url.Parse(c.url); err == nil && !validPort(u.Port()) {
+		return &Error{msg: "vexo: batch not sent: Host must be an http or https URL with a port from 0 to 65535; check the Host setting", Batch: batch}
+	}
 	maxRetries := c.maxRetries
 	if c.circuitOpen {
 		maxRetries = 0
@@ -183,6 +188,11 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("User-Agent", "vexo-go/"+version)
+	if user := req.URL.User; user != nil {
+		// As http.Client sends it, for a proxy in front of the API that asks for one.
+		password, _ := user.Password()
+		req.SetBasicAuth(user.Username(), password)
+	}
 	// A redirect is reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body
 	// after a 301, 302, or 303, and a 200 to that GET would count as delivered. The transport alone never follows
 	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
@@ -274,4 +284,10 @@ func retryAfter(header string, now time.Time) (time.Duration, bool) {
 		return min(max(at.Sub(now), 0), maxRetryAfter), true
 	}
 	return 0, false
+}
+
+// validPort reports whether port, as url.URL.Port returns it, is empty or a number from 0 to 65535.
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return port == "" || err == nil && n <= 65535
 }

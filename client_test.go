@@ -217,8 +217,10 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
-	if _, err := New("key", Config{Host: "api.vexo.co"}); err == nil {
-		t.Error("New accepted a Host without a scheme")
+	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://"} {
+		if _, err := New("key", Config{Host: host}); err == nil {
+			t.Errorf("New accepted the Host %q", host)
+		}
 	}
 }
 
@@ -547,6 +549,26 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 	}
 }
 
+func TestReportsEachBatchAtOnceWhenHostHasAPortPast65535(t *testing.T) {
+	// New accepts it, as url.Parse does, and keeps accepting it: an error from New could stop an app from starting.
+	// Sent, every request would fail as if the network were down (SPEC W3).
+	c, errs := newClient(t, "http://127.0.0.1:99999", Config{MaxRetries: 1})
+	for _, event := range []string{"a", "b"} {
+		must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+		must(t, c.Flush(context.Background()))
+	}
+	got := errs.vexoErrors(t)
+	const want = "vexo: batch not sent: Host must be an http or https URL with a port from 0 to 65535; check the Host setting"
+	if len(got) != 2 || c.circuitOpen {
+		t.Fatalf("errors = %v, circuit open = %v, want two errors and a closed circuit", got, c.circuitOpen)
+	}
+	for i, e := range got {
+		if e.Error() != want || e.Status != 0 || len(e.Batch) != 1 || !strings.Contains(string(e.Batch[0]), `"event":"`+"ab"[i:i+1]+`"`) {
+			t.Errorf("error %d = %v (status %d, batch %s), want %q with its batch", i, e, e.Status, e.Batch, want)
+		}
+	}
+}
+
 func TestDoesNotFollowARedirectAndReportsItWithoutChangingTheCircuit(t *testing.T) {
 	const message = "vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting"
 	at := map[string]string{"Location": "/v1/batch"}
@@ -639,7 +661,7 @@ func TestTimesOutABodyReadAtTimeout(t *testing.T) {
 	}
 }
 
-func TestKeepsAPasswordInHostOutOfErrors(t *testing.T) {
+func TestSendsAPasswordInHostAsBasicAuthAndKeepsItOutOfErrors(t *testing.T) {
 	api := newFakeAPI(t)
 	c, errs := newClient(t, strings.Replace(api.URL, "http://", "http://user:secret@", 1),
 		Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
@@ -653,6 +675,10 @@ func TestKeepsAPasswordInHostOutOfErrors(t *testing.T) {
 	got := errs.vexoErrors(t)
 	if len(got) != 1 || strings.Contains(got[0].Error(), "secret") || !strings.Contains(got[0].Error(), "user:xxxxx@") {
 		t.Errorf("errors = %v, want one whose URL shows the password as xxxxx", got)
+	}
+	// As http.Client sends it, for a proxy in front of the API that asks for one.
+	if sent := api.snapshot(); len(sent) != 1 || sent[0].header.Get("Authorization") != "Basic dXNlcjpzZWNyZXQ=" {
+		t.Errorf("requests = %v, want one with the user and password as Basic auth", sent)
 	}
 }
 
