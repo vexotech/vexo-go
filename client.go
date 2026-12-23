@@ -155,7 +155,7 @@ func New(apiKey string, config Config) (*Client, error) {
 		// Not repeated: it could hold a password that url.Parse didn't get far enough to find.
 		return nil, errors.New("vexo: Host must be an http or https URL")
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, fmt.Errorf("vexo: Host must be an http or https URL, got %q", u.Redacted())
 	}
 	maxRetries := orDefault(config.MaxRetries, 3)

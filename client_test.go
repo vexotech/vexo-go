@@ -219,7 +219,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
-	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://"} {
+	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://", "http://:8080"} {
 		if _, err := New("key", Config{Host: host}); err == nil {
 			t.Errorf("New accepted the Host %q", host)
 		}
