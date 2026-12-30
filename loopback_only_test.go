@@ -13,10 +13,11 @@ import (
 	"testing"
 )
 
-// Tests may connect only to this machine: a connection to any other host fails before a byte leaves the process, so no
-// test can reach Vexo's production API (api.vexo.co, the default Host), as tests of another Vexo SDK did once and nearly
-// did again. The client sends through http.DefaultTransport and builds no transport of its own; a test that swaps in
-// its own RoundTripper sends nothing. TestMain turns the default transport's proxy off, since DialContext would see
+// Tests may connect only to this machine: a connection through http.DefaultTransport to any other host fails before a
+// byte leaves the process, so no test can reach Vexo's production API (api.vexo.co, the default Host), as tests of
+// another Vexo SDK did once and nearly did again. The client sends through http.DefaultTransport (noRedirects only
+// wraps it), and so do the tests; a test that swaps in its own RoundTripper sends nothing. A test that dialed by other
+// means (net.Dial, a transport of its own) wouldn't be guarded; none does. TestMain turns the default transport's proxy off, since DialContext would see
 // only a proxy's address, and the proxy would be asked to CONNECT to the real host (HTTPS_PROXY pointing at a local
 // proxy, say). It then wraps DialContext, which gets the host name before it is looked up. Each refused attempt fails
 // the run, unless the canary test took it.

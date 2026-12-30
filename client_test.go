@@ -578,8 +578,8 @@ func TestValidPort(t *testing.T) {
 }
 
 func TestReportsEachBatchAtOnceWhenHostHasAPortPast65535(t *testing.T) {
-	// New accepts it, as it always has: a new error from New in a patch release could stop an app that starts today
-	// (EM decision). Sent, every request would fail as if the network were down (SPEC W3).
+	// New accepts it, as it always has: a new error from New in a patch release could stop an app that starts today.
+	// Sent, every request would fail as if the network were down (SPEC W3).
 	c, errs := newClient(t, "http://127.0.0.1:99999", Config{MaxRetries: 1})
 	for _, event := range []string{"a", "b"} {
 		must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
@@ -1067,7 +1067,7 @@ func TestCloseReportsANetworkErrorWhenItsDeadlineEndsTheWait(t *testing.T) {
 
 func TestSendsToThisMachineWhenHostHasAPortButNoHostName(t *testing.T) {
 	// Go dials this machine for an empty host name, so such a Host has always delivered: New keeps accepting it,
-	// as a new error from New in a patch release could stop an app that starts today (EM decision).
+	// as a new error from New in a patch release could stop an app that starts today.
 	api := newFakeAPI(t)
 	_, port, err := net.SplitHostPort(api.Listener.Addr().String())
 	must(t, err)
