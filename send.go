@@ -209,6 +209,8 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Each error names the request by its URL without a password, as http.Client's do.
+	fail := func(err error) error { return &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err} }
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("User-Agent", "vexo-go/"+version)
@@ -222,8 +224,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
 	transport := http.DefaultTransport
 	if transport == nil { // as http.Client reports it
-		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(),
-			Err: errors.New("http: no Client.Transport or DefaultTransport")}
+		return nil, nil, fail(errors.New("http: no Client.Transport or DefaultTransport"))
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
@@ -232,13 +233,12 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 		if record, ok := err.(tls.RecordHeaderError); ok && string(record.RecordHeader[:]) == "HTTP/" {
 			err = http.ErrSchemeMismatch
 		}
-		return nil, nil, timedOut(&url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err})
+		return nil, nil, timedOut(fail(err))
 	}
 	// For a RoundTripper (a test mock, say) that breaks its contract: no response is an error, as with http.Client,
 	// and a nil Body reads as empty.
 	if resp == nil {
-		return nil, nil, &url.Error{Op: "Post", URL: req.URL.Redacted(),
-			Err: errors.New("the transport returned no response")}
+		return nil, nil, fail(errors.New("the transport returned no response"))
 	}
 	if resp.Body == nil {
 		resp.Body = http.NoBody
