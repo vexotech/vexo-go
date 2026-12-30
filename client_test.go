@@ -218,7 +218,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 
 	// Whitespace and slashes at the end, in any mix, and a Host that's empty once they're removed selects the default.
 	for host, want := range map[string]string{"http://localhost:8080 /": "http://localhost:8080/v1/batch",
-		" \n": defaultHost + "/v1/batch"} {
+		"http://localhost:8080/\r/": "http://localhost:8080/v1/batch", " \n": defaultHost + "/v1/batch"} {
 		c3, err := New("key", Config{Host: host})
 		must(t, err)
 		c3.Close(context.Background())
@@ -682,11 +682,11 @@ func TestReportsA2xxWhoseBodyIsNotTheAPIsWithoutChangingTheCircuit(t *testing.T)
 }
 
 func TestTrimsWhitespaceAroundTheAPIKey(t *testing.T) {
-	// A key read from a file ends in a newline, which net/http refuses in a header: every batch failed as a network
-	// error, retried, and opened the circuit.
+	// A key read from a file ends in a newline, or a carriage return and a newline, which net/http refuses in a header:
+	// every batch failed as a network error, retried, and opened the circuit.
 	api := newFakeAPI(t)
 	errs := &recorder{}
-	c, err := New("test-key\n", Config{Host: api.URL, FlushInterval: time.Minute, OnError: errs.add})
+	c, err := New(" test-key\r\n", Config{Host: api.URL, FlushInterval: time.Minute, OnError: errs.add})
 	must(t, err)
 	t.Cleanup(func() { c.Close(context.Background()) })
 
