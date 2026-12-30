@@ -31,8 +31,8 @@ type Error struct {
 	// was rejected, failed messages whose resend the shutdown deadline stopped, or what was still
 	// queued at the shutdown deadline.
 	Batch []json.RawMessage
-	// Dropped lists the messages the API dropped, or still reported as failed after the last
-	// retry, each with the API's reason.
+	// Dropped lists the messages the API dropped, or reported as failed and won't be resent (still
+	// failed after the last retry, or naming no message of the batch), each with the API's reason.
 	Dropped []DroppedMessage
 	// Err is the underlying error, such as a network error, or nil.
 	Err error
@@ -46,16 +46,26 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // DroppedMessage is a message the API didn't store.
 type DroppedMessage struct {
-	// Message is the message's JSON.
+	// Message is the message's JSON, or nil when the API's entry names no message of the batch.
 	Message json.RawMessage
 	// Reason is the API's reason, such as "event is required".
 	Reason string
 }
 
-// One entry of the dropped or failed list of an API response; Index is the message's position in the request.
+// One entry of the dropped or failed list of an API response; Index is the message's position in the request, as
+// the JSON the API sent: an int would read a missing index as 0, the first message, and a *int one that isn't an
+// integer ("1", 1.5, true).
 type messageResult struct {
-	Index  int    `json:"index"`
-	Reason string `json:"reason"`
+	Index  json.RawMessage `json:"index"`
+	Reason string          `json:"reason"`
+}
+
+// message is the message of batch that r names, or nil when its index isn't a JSON integer that names one.
+func (r messageResult) message(batch []json.RawMessage) json.RawMessage {
+	if i, err := strconv.Atoi(string(r.Index)); err == nil && i >= 0 && i < len(batch) {
+		return batch[i]
+	}
+	return nil
 }
 
 // drain sends everything queued, a batch at a time. Once the shutdown deadline has passed, it
@@ -144,12 +154,14 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			_ = json.Unmarshal(envelope["data"], &result) // a data that isn't an object: nothing dropped or failed
 			c.report(batch, result.Dropped, "the server dropped")
-			failed := pick(batch, result.Failed)
-			if len(failed) == 0 {
-				return nil
-			}
 			if last {
 				c.report(batch, result.Failed, "the server could not store")
+				return nil
+			}
+			failed, unmatched := pick(batch, result.Failed)
+			// An entry that names no message of the batch can't be resent, so it's reported now.
+			c.report(batch, unmatched, "the server could not store")
+			if len(failed) == 0 {
 				return nil
 			}
 			batch = failed
@@ -241,11 +253,7 @@ func (c *Client) report(batch []json.RawMessage, results []messageResult, what s
 	}
 	err := &Error{msg: fmt.Sprintf("vexo: %s %d message(s): %s", what, len(results), results[0].Reason)}
 	for _, r := range results {
-		var m json.RawMessage
-		if r.Index >= 0 && r.Index < len(batch) {
-			m = batch[r.Index]
-		}
-		err.Dropped = append(err.Dropped, DroppedMessage{Message: m, Reason: r.Reason})
+		err.Dropped = append(err.Dropped, DroppedMessage{Message: r.message(batch), Reason: r.Reason})
 	}
 	c.onError(err)
 }
@@ -276,15 +284,16 @@ func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawM
 	return &Error{Status: status, Batch: batch, Err: bodyErr, msg: msg}
 }
 
-// pick returns the messages of batch at the indexes in results.
-func pick(batch []json.RawMessage, results []messageResult) []json.RawMessage {
-	var picked []json.RawMessage
+// pick returns the messages of batch that results name, and the results that name none.
+func pick(batch []json.RawMessage, results []messageResult) (picked []json.RawMessage, unmatched []messageResult) {
 	for _, r := range results {
-		if r.Index >= 0 && r.Index < len(batch) {
-			picked = append(picked, batch[r.Index])
+		if m := r.message(batch); m != nil {
+			picked = append(picked, m)
+		} else {
+			unmatched = append(unmatched, r)
 		}
 	}
-	return picked
+	return picked, unmatched
 }
 
 // backoff is exponential with jitter: half of 1s, 2s, 4s... (capped at 30s) plus a random part of the other half.

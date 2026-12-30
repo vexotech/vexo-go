@@ -909,6 +909,86 @@ func TestSendsAgainOnlyTheMessagesTheAPIReportsAsFailed(t *testing.T) {
 	}
 }
 
+func TestReportsAFailedEntryThatNamesNoMessageAtOnce(t *testing.T) {
+	// A failed entry that names no message of the batch (an index past it, one that isn't a JSON integer, or none, or
+	// an entry that isn't an object) can't be resent, so it's reported at once; the entries that name a message are
+	// resent as before.
+	for _, tc := range []struct {
+		name, failed string
+		maxRetries   int
+		events       string
+		errors       []string
+	}{
+		{"no entry names a message", `[{"index":7,"reason":"gone"},{"reason":"no index"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 2 message(s): gone [gone@ no index@]"}},
+		{"another entry is resent", `[{"index":1,"reason":"retry"},{"index":-1,"reason":"gone"}]`, 1,
+			"[a b b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"none names a message on the last attempt", `[{"index":7,"reason":"gone"}]`, -1,
+			"[a b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"with another on the last attempt", `[{"index":1,"reason":"retry"},{"index":7,"reason":"gone"}]`, -1,
+			"[a b]", []string{"vexo: the server could not store 2 message(s): retry [retry@b gone@]"}},
+		{"an index one past the batch", `[{"index":2,"reason":"gone"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"an index that isn't a JSON integer", `[{"index":"1","reason":"a"},{"index":1.5,"reason":"b"},{"index":true,"reason":"c"},{"index":1e0,"reason":"d"},{"index":99999999999999999999,"reason":"e"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 5 message(s): a [a@ b@ c@ d@ e@]"}},
+		{"an entry that isn't an object", `[5,{"index":1,"reason":"retry"}]`, 1,
+			"[a b b]", []string{"vexo: the server could not store 1 message(s):  [@]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, apiResponse{status: 200,
+				body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],"failed":` + tc.failed + `}}`})
+			c, errs := newClient(t, api.URL, Config{FlushAt: 2, MaxRetries: tc.maxRetries})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "b"}))
+			must(t, c.Flush(context.Background()))
+
+			var got []string
+			for _, e := range errs.vexoErrors(t) {
+				var entries []string
+				for _, d := range e.Dropped {
+					var m captureMessage
+					if d.Message != nil {
+						must(t, json.Unmarshal(d.Message, &m))
+					}
+					entries = append(entries, d.Reason+"@"+m.Event)
+				}
+				got = append(got, fmt.Sprintf("%s %v", e.Error(), entries))
+			}
+			if events := fmt.Sprint(api.events()); events != tc.events || fmt.Sprint(got) != fmt.Sprint(tc.errors) {
+				t.Errorf("events %s, errors %q; want %s, %q", events, got, tc.events, tc.errors)
+			}
+		})
+	}
+}
+
+func TestReadsADroppedOrFailedThatIsNotAListAsNothing(t *testing.T) {
+	// SPEC W6: the API always sends both as lists, so this is a malformed answer. The value that isn't a list names
+	// nothing, and the other list is still read.
+	for _, tc := range []struct{ name, data, events, errors string }{
+		{"dropped", `"dropped":"x","failed":[{"index":1,"reason":"retry"}]`, "[a b b]", "[]"},
+		{"failed", `"dropped":[{"index":0,"reason":"gone"}],"failed":"x"`, "[a b]",
+			"[vexo: the server dropped 1 message(s): gone]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,` + tc.data + `}}`})
+			c, errs := newClient(t, api.URL, Config{FlushAt: 2, MaxRetries: 1})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "b"}))
+			must(t, c.Flush(context.Background()))
+
+			var got []string
+			for _, e := range errs.vexoErrors(t) {
+				got = append(got, e.Error())
+			}
+			if events := fmt.Sprint(api.events()); events != tc.events || fmt.Sprint(got) != tc.errors {
+				t.Errorf("events %s, errors %q; want %s, %s", events, got, tc.events, tc.errors)
+			}
+		})
+	}
+}
+
 func TestReportsMessagesStillFailedAfterTheLastRetry(t *testing.T) {
 	api := newFakeAPI(t, apiResponse{status: 200,
 		body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`})
