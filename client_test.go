@@ -1089,14 +1089,18 @@ func (s sloppyTransport) RoundTrip(*http.Request) (*http.Response, error) { retu
 func TestCopesWithATransportThatLeavesBodyOrResponseNil(t *testing.T) {
 	saved := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = saved })
+	// Each as on main: a nil Body is delivered; a nil response is a network error that names the transport; a nil
+	// DefaultTransport (as a test suite sets it to block the network) is reported. A 3xx with a nil Header is reported,
+	// not a panic in noRedirects.
 	for _, tc := range []struct {
 		name      string
 		transport http.RoundTripper
-		errors    int
+		want      string // in the one error; "" for none
 	}{
-		{"nil Body", sloppyTransport{&http.Response{StatusCode: 200, Header: http.Header{}}}, 0}, // delivered, as on main
-		{"nil response", sloppyTransport{nil}, 1},                                                // a network error
-		{"nil DefaultTransport", nil, 1},                                                         // as a test suite sets it to block the network; reported, as on main
+		{"nil Body", sloppyTransport{&http.Response{StatusCode: 200, Header: http.Header{}}}, ""},
+		{"nil response", sloppyTransport{nil}, "RoundTripper implementation (vexo.sloppyTransport) returned a nil *Response"},
+		{"nil DefaultTransport", nil, "http: no Client.Transport or DefaultTransport"},
+		{"3xx with a nil Header", sloppyTransport{&http.Response{StatusCode: 302}}, "batch rejected with HTTP 302"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			http.DefaultTransport = tc.transport // no request leaves the process
@@ -1105,8 +1109,9 @@ func TestCopesWithATransportThatLeavesBodyOrResponseNil(t *testing.T) {
 			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
 			must(t, c.Flush(context.Background()))
 
-			if got := errs.vexoErrors(t); len(got) != tc.errors {
-				t.Errorf("errors = %v, want %d", got, tc.errors)
+			got := errs.vexoErrors(t)
+			if tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || !strings.Contains(got[0].Error(), tc.want)) {
+				t.Errorf("errors = %v, want one with %q", got, tc.want)
 			}
 		})
 	}

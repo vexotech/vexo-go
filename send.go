@@ -222,8 +222,11 @@ func (noRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("http: no Client.Transport or DefaultTransport")
 	}
 	resp, err := transport.RoundTrip(req)
-	if err == nil && resp != nil && resp.StatusCode/100 == 3 {
-		if location := resp.Header.Get("Location"); location != "" {
+	if err == nil && resp == nil { // as http.Client reports it, naming the caller's transport, not this one
+		return nil, fmt.Errorf("http: RoundTripper implementation (%T) returned a nil *Response with a nil error", transport)
+	}
+	if err == nil && resp.StatusCode/100 == 3 {
+		if location := resp.Header.Get("Location"); location != "" { // a Header can be nil, so set only then
 			resp.Header.Set(movedLocation, location)
 		}
 		resp.Header.Del("Location")
