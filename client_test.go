@@ -697,6 +697,22 @@ func TestTrimsWhitespaceAroundTheAPIKey(t *testing.T) {
 	if len(requests) != 1 || requests[0].header.Get("X-Api-Key") != "test-key" || len(errs.all()) != 0 {
 		t.Errorf("%d request(s), errors = %v, want one request with the key trimmed", len(requests), errs.all())
 	}
+
+	// A key of only whitespace is accepted, as on main: an error from New could stop a program that starts today. The
+	// API rejects each batch it sends, and the rejection reaches OnError.
+	rejecting := newFakeAPI(t, apiResponse{status: 401, body: `{"success":false,"code":401}`})
+	errs = &recorder{}
+	blank, err := New(" \n", Config{Host: rejecting.URL, FlushInterval: time.Minute, OnError: errs.add})
+	must(t, err)
+	t.Cleanup(func() { blank.Close(context.Background()) })
+
+	must(t, blank.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, blank.Flush(context.Background()))
+
+	sent, got := rejecting.snapshot(), errs.vexoErrors(t)
+	if len(sent) != 1 || sent[0].header.Get("X-Api-Key") != "" || len(got) != 1 || got[0].Status != 401 {
+		t.Errorf("%d request(s), errors = %v, want one request with an empty key and its 401 reported", len(sent), got)
+	}
 }
 
 func TestSendsAPasswordInHostAsBasicAuthAndKeepsItOutOfErrors(t *testing.T) {
