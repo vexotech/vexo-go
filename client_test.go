@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -26,6 +27,7 @@ type fakeAPI struct {
 	requests  []apiRequest
 	responses []apiResponse
 	held      chan struct{}
+	gets      int // GET requests: a client that follows a redirect resends the POST as a GET
 }
 
 type apiRequest struct {
@@ -47,6 +49,14 @@ type apiResponse struct {
 func newFakeAPI(t *testing.T, responses ...apiResponse) *fakeAPI {
 	api := &fakeAPI{responses: responses}
 	api.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Answer a GET as if it delivered the batch, as a server that a redirect points at might.
+		if r.Method == http.MethodGet {
+			api.mu.Lock()
+			api.gets++
+			api.mu.Unlock()
+			io.WriteString(w, `{"success":true,"code":200,"data":{"accepted":1,"dropped":[],"failed":[]}}`)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var parsed struct{ Batch []map[string]any }
 		decoder := json.NewDecoder(bytes.NewReader(body))
@@ -198,18 +208,37 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 		t.Errorf("defaults = %v, want %v", got, want)
 	}
 
-	c2, err := New("key", Config{Host: "http://localhost:8080/", FlushAt: 1000, MaxRetries: -1, FlushInterval: -1})
+	// Whitespace around Host, as a .env file can leave it, is removed with the trailing slash.
+	c2, err := New("key", Config{Host: " http://localhost:8080/ \n", FlushAt: 1000, MaxRetries: -1, FlushInterval: -1})
 	must(t, err)
 	defer c2.Close(context.Background())
 	if c2.url != "http://localhost:8080/v1/batch" || c2.flushAt != maxBatchSize || c2.maxRetries != 0 || c2.flushInterval != 0 {
 		t.Errorf("url, flushAt, maxRetries, flushInterval = %q, %d, %d, %v", c2.url, c2.flushAt, c2.maxRetries, c2.flushInterval)
 	}
 
+	// Whitespace and slashes at the end, in any mix, and a Host that's empty once they're removed selects the default.
+	for host, want := range map[string]string{"http://localhost:8080 /": "http://localhost:8080/v1/batch",
+		"http://localhost:8080/\r/": "http://localhost:8080/v1/batch", " \n": defaultHost + "/v1/batch"} {
+		c3, err := New("key", Config{Host: host})
+		must(t, err)
+		c3.Close(context.Background())
+		if c3.url != want {
+			t.Errorf("New(Host: %q).url = %q, want %q", host, c3.url, want)
+		}
+	}
 	if _, err := New("", Config{}); err == nil {
 		t.Error("New accepted an empty API key")
 	}
-	if _, err := New("key", Config{Host: "api.vexo.co"}); err == nil {
-		t.Error("New accepted a Host without a scheme")
+	for _, host := range []string{"api.vexo.co", "ftp://api.vexo.co", "https://", "/", " / "} {
+		if _, err := New("key", Config{Host: host}); err == nil {
+			t.Errorf("New accepted the Host %q", host)
+		}
+	}
+	// Its error doesn't repeat a password, whether or not url.Parse can read the Host.
+	for _, host := range []string{"ftp://user:secret@api.vexo.co", "https://user:secret@api.vexo.co:99x", "user:secret@api.vexo.co"} {
+		if _, err := New("key", Config{Host: host}); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("New(%q) = %v, want an error without the password", host, err)
+		}
 	}
 }
 
@@ -532,8 +561,178 @@ func TestDoesNotRetryA4xxAndReportsIt(t *testing.T) {
 		t.Errorf("got %d requests, want 1", n)
 	}
 	got := errs.vexoErrors(t)
-	if len(got) != 1 || got[0].Status != 401 || len(got[0].Batch) != 1 {
-		t.Errorf("errors = %v, want one with status 401 and the batch", got)
+	want := `vexo: batch rejected with HTTP 401: {"success":false,"message":"Permission denied"}`
+	if len(got) != 1 || got[0].Status != 401 || len(got[0].Batch) != 1 || got[0].Error() != want {
+		t.Errorf("errors = %v, want one with status 401, the batch, and %q", got, want)
+	}
+}
+
+func TestValidPort(t *testing.T) {
+	// No port is the default Host's case: a wrong answer there would report every batch unsent.
+	for port, want := range map[string]bool{"": true, "0": true, "443": true, "65535": true, "65536": false,
+		"99999999999999999999": false} {
+		if got := validPort(port); got != want {
+			t.Errorf("validPort(%q) = %v, want %v", port, got, want)
+		}
+	}
+}
+
+func TestReportsEachBatchAtOnceWhenHostHasAPortPast65535(t *testing.T) {
+	// New accepts it, as it always has: a new error from New in a patch release could stop an app that starts today.
+	// Sent, every request would fail as if the network were down (SPEC W3).
+	c, errs := newClient(t, "http://127.0.0.1:99999", Config{MaxRetries: 1})
+	for _, event := range []string{"a", "b"} {
+		must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+		must(t, c.Flush(context.Background()))
+	}
+	got := errs.vexoErrors(t)
+	const want = "vexo: batch not sent: Host's port must be a number from 0 to 65535; check the host setting"
+	if len(got) != 2 || c.circuitOpen {
+		t.Fatalf("errors = %v, circuit open = %v, want two errors and a closed circuit", got, c.circuitOpen)
+	}
+	for i, e := range got {
+		if e.Error() != want || e.Status != 0 || len(e.Batch) != 1 || !strings.Contains(string(e.Batch[0]), `"event":"`+"ab"[i:i+1]+`"`) {
+			t.Errorf("error %d = %v (status %d, batch %s), want %q with its batch", i, e, e.Status, e.Batch, want)
+		}
+	}
+}
+
+func TestDoesNotFollowARedirectAndReportsItWithoutChangingTheCircuit(t *testing.T) {
+	const message = "vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting"
+	at := map[string]string{"Location": "/v1/batch"}
+	for _, test := range []struct {
+		name     string
+		response apiResponse
+		want     string
+	}{
+		{"301", apiResponse{status: 301, header: at}, message + " (Location: /v1/batch)"},
+		{"308", apiResponse{status: 308, header: at}, message + " (Location: /v1/batch)"},
+		{"302 without a Location", apiResponse{status: 302}, message},
+		// Go's http.Client fails a redirect whose Location it can't parse before it asks CheckRedirect.
+		{"301 whose Location doesn't parse", apiResponse{status: 301, header: map[string]string{"Location": "http://[::1"}},
+			message + " (Location: http://[::1)"},
+		{"307 whose body breaks off", apiResponse{status: 307, header: at, breakOff: true},
+			message + " (Location: /v1/batch) (body cut off: unexpected EOF)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+			api := newFakeAPI(t, test.response, retry, retry, test.response, retry)
+			c, errs := newClient(t, api.URL, Config{MaxRetries: 1})
+
+			for _, event := range []string{"moved", "next", "again", "last"} {
+				must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+				must(t, c.Flush(context.Background()))
+			}
+
+			// Each redirect is reported, not followed or retried. It doesn't open the circuit: "next" still gets
+			// its retry, and uses it up. Nor does it close the circuit "next" opened: "last" gets a single attempt.
+			api.mu.Lock()
+			gets := api.gets
+			api.mu.Unlock()
+			if got := api.events(); fmt.Sprint(got) != "[moved next next again last]" || gets != 0 {
+				t.Errorf("POSTs = %v and %d GET(s), want [moved next next again last] and none", got, gets)
+			}
+			got := errs.vexoErrors(t)
+			want := fmt.Sprintf(test.want, test.response.status)
+			if len(got) != 4 || got[1].Status != 500 || got[3].Status != 500 {
+				t.Fatalf("errors = %v, want the redirect, the 500, the redirect, the 500", got)
+			}
+			for _, e := range []*Error{got[0], got[2]} {
+				if e.Status != test.response.status || len(e.Batch) != 1 || e.Error() != want {
+					t.Errorf("error = %v, want status %d, the batch, and %q", e, test.response.status, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReportsA2xxWhoseBodyIsNotTheAPIsWithoutChangingTheCircuit(t *testing.T) {
+	// A proxy's or a web server's page may have passed the batch on: it's reported, not retried, and the circuit is
+	// left as it is (SPEC C27). The API's every answer is a JSON object with a success key.
+	const want = "vexo: batch sent, but the HTTP 200 response isn't the Vexo API's; check the host setting"
+	for name, body := range map[string]string{"HTML": "<html>ok</html>", "array": "[]", "null": "null",
+		"no success key": `{"data":{}}`, "not UTF-8": "\xff", "Success, not success": `{"Success":true}`} {
+		t.Run(name, func(t *testing.T) {
+			retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
+			page := apiResponse{status: 200, body: body}
+			api := newFakeAPI(t, page, retry, retry, page, retry, apiResponse{status: 204})
+			c, errs := newClient(t, api.URL, Config{MaxRetries: 1})
+
+			for _, event := range []string{"page", "next", "again", "last", "empty"} {
+				must(t, c.Capture(Capture{DistinctID: "u", Event: event}))
+				must(t, c.Flush(context.Background()))
+			}
+
+			// The page isn't retried. It doesn't open the circuit: "next" still gets its retry, and uses it up. Nor
+			// does it close the circuit "next" opened: "last" gets a single attempt. A 204 counts as delivered.
+			if got := api.events(); fmt.Sprint(got) != "[page next next again last empty]" {
+				t.Errorf("POSTs = %v, want [page next next again last empty]", got)
+			}
+			got := errs.vexoErrors(t)
+			if len(got) != 4 || got[1].Status != 500 || got[3].Status != 500 {
+				t.Fatalf("errors = %v, want the page, the 500, the page, the 500", got)
+			}
+			for _, e := range []*Error{got[0], got[2]} {
+				if e.Status != 200 || len(e.Batch) != 1 || e.Error() != want {
+					t.Errorf("error = %v, want status 200, the batch, and %q", e, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTrimsWhitespaceAroundTheAPIKey(t *testing.T) {
+	// A key read from a file ends in a newline, or a carriage return and a newline, which net/http refuses in a header:
+	// every batch failed as a network error, retried, and opened the circuit.
+	api := newFakeAPI(t)
+	errs := &recorder{}
+	c, err := New(" test-key\r\n", Config{Host: api.URL, FlushInterval: time.Minute, OnError: errs.add})
+	must(t, err)
+	t.Cleanup(func() { c.Close(context.Background()) })
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, c.Flush(context.Background()))
+
+	requests := api.snapshot()
+	if len(requests) != 1 || requests[0].header.Get("X-Api-Key") != "test-key" || len(errs.all()) != 0 {
+		t.Errorf("%d request(s), errors = %v, want one request with the key trimmed", len(requests), errs.all())
+	}
+
+	// A key of only whitespace is accepted, as on main: an error from New could stop a program that starts today. The
+	// API rejects each batch it sends, and the rejection reaches OnError.
+	rejecting := newFakeAPI(t, apiResponse{status: 401, body: `{"success":false,"code":401}`})
+	errs = &recorder{}
+	blank, err := New(" \n", Config{Host: rejecting.URL, FlushInterval: time.Minute, OnError: errs.add})
+	must(t, err)
+	t.Cleanup(func() { blank.Close(context.Background()) })
+
+	must(t, blank.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, blank.Flush(context.Background()))
+
+	sent, got := rejecting.snapshot(), errs.vexoErrors(t)
+	if len(sent) != 1 || sent[0].header.Get("X-Api-Key") != "" || len(got) != 1 || got[0].Status != 401 {
+		t.Errorf("%d request(s), errors = %v, want one request with an empty key and its 401 reported", len(sent), got)
+	}
+}
+
+func TestSendsAPasswordInHostAsBasicAuthAndKeepsItOutOfErrors(t *testing.T) {
+	api := newFakeAPI(t)
+	c, errs := newClient(t, strings.Replace(api.URL, "http://", "http://user:secret@", 1),
+		Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
+	api.hold(t)
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, c.Flush(ctx))
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || strings.Contains(got[0].Error(), "secret") || !strings.Contains(got[0].Error(), "user:***@") {
+		t.Errorf("errors = %v, want one whose URL shows the password as ***", got)
+	}
+	// As http.Client sends it, for a proxy in front of the API that asks for one.
+	if sent := api.snapshot(); len(sent) != 1 || sent[0].header.Get("Authorization") != "Basic dXNlcjpzZWNyZXQ=" {
+		t.Errorf("requests = %v, want one with the user and password as Basic auth", sent)
 	}
 }
 
@@ -676,8 +875,9 @@ func TestReportsTheMessagesTheAPIDropped(t *testing.T) {
 	}
 }
 
-func TestCountsAn2xxBodyItCannotReadAsSuccess(t *testing.T) {
-	api := newFakeAPI(t, apiResponse{status: 200, body: "OK"})
+func TestCountsAnEnvelopeWhoseDataIsNotAnObjectAsDelivered(t *testing.T) {
+	// SPEC W6: nothing dropped or failed. A body that isn't the envelope at all is reported (SPEC C27).
+	api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"data":"OK"}`})
 	c, errs := newClient(t, api.URL, Config{})
 
 	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
@@ -823,6 +1023,132 @@ func TestCloseGivesUpAtShutdownTimeoutWhenTheAPIIsUnreachable(t *testing.T) {
 	}
 	if reported != 5 || !deadline {
 		t.Errorf("reported %d messages (deadline error: %v), want all 5", reported, deadline)
+	}
+}
+
+func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response apiResponse
+		status   int
+		prefix   string
+		cause    error
+	}{
+		{"429", apiResponse{status: 429, header: map[string]string{"Retry-After": "30"}}, 429, "vexo: batch rejected with HTTP 429: ", nil},
+		// The deadline comes before the backoff (at least 500 ms) ends.
+		{"cut-off 200", apiResponse{status: 200, breakOff: true}, 0, "vexo: batch sent, but its HTTP 200 response broke off: ", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, tc.response)
+			c, errs := newClient(t, api.URL, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+			if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+			}
+
+			got := errs.vexoErrors(t)
+			if len(api.snapshot()) != 1 || len(got) != 1 || got[0].Status != tc.status || len(got[0].Batch) != 1 ||
+				!strings.HasPrefix(got[0].Error(), tc.prefix) {
+				t.Fatalf("%d request(s), errors = %v, want 1 request and 1 error with status %d and the prefix %q",
+					len(api.snapshot()), got, tc.status, tc.prefix)
+			}
+			if tc.cause != nil && !errors.Is(got[0], tc.cause) {
+				t.Errorf("error = %v, want it to wrap %v", got[0], tc.cause)
+			}
+		})
+	}
+}
+
+func TestCloseReportsANetworkErrorWhenItsDeadlineEndsTheWait(t *testing.T) {
+	// The deadline comes before the backoff (at least 500 ms) ends: the refused connection is reported, not the
+	// canceled request that would follow (SPEC C17).
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	host := "http://" + listener.Addr().String()
+	listener.Close() // connections are refused from now on
+	c, errs := newClient(t, host, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+	}
+
+	got := errs.vexoErrors(t)
+	if len(got) != 1 || got[0].Status != 0 || len(got[0].Batch) != 1 ||
+		!strings.HasPrefix(got[0].Error(), "vexo: batch not sent: Post ") || !errors.Is(got[0], syscall.ECONNREFUSED) {
+		t.Fatalf("errors = %v, want 1 error without a status that wraps the refused connection", got)
+	}
+}
+
+func TestSendsToThisMachineWhenHostHasAPortButNoHostName(t *testing.T) {
+	// Go dials this machine for an empty host name, so such a Host has always delivered: New keeps accepting it,
+	// as a new error from New in a patch release could stop an app that starts today.
+	api := newFakeAPI(t)
+	_, port, err := net.SplitHostPort(api.Listener.Addr().String())
+	must(t, err)
+	c, errs := newClient(t, "http://:"+port, Config{})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	must(t, c.Flush(context.Background()))
+
+	if len(api.snapshot()) != 1 || len(errs.all()) != 0 {
+		t.Errorf("%d request(s), errors = %v, want 1 request and no error", len(api.snapshot()), errs.all())
+	}
+}
+
+// A RoundTripper that breaks the contract as a test mock might: http.Client copes, so the client must too.
+type sloppyTransport struct{ resp *http.Response }
+
+func (s sloppyTransport) RoundTrip(*http.Request) (*http.Response, error) { return s.resp, nil }
+
+func TestCopesWithATransportThatLeavesBodyOrResponseNil(t *testing.T) {
+	saved := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = saved })
+	// Each as on main: a nil Body is delivered; a nil response is a network error that names the transport; a nil
+	// DefaultTransport (as a test suite sets it to block the network) is reported. A 3xx with a nil Header is reported,
+	// not a panic in noRedirects.
+	for _, tc := range []struct {
+		name      string
+		transport http.RoundTripper
+		want      string // in the one error; "" for none
+	}{
+		{"nil Body", sloppyTransport{&http.Response{StatusCode: 200, Header: http.Header{}}}, ""},
+		{"nil response", sloppyTransport{nil}, "RoundTripper implementation (vexo.sloppyTransport) returned a nil *Response"},
+		{"nil DefaultTransport", nil, "http: no Client.Transport or DefaultTransport"},
+		{"3xx with a nil Header", sloppyTransport{&http.Response{StatusCode: 302}}, "batch rejected with HTTP 302"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			http.DefaultTransport = tc.transport // no request leaves the process
+			c, errs := newClient(t, "http://127.0.0.1:9", Config{MaxRetries: -1})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+			must(t, c.Flush(context.Background()))
+
+			got := errs.vexoErrors(t)
+			if tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || !strings.Contains(got[0].Error(), tc.want)) {
+				t.Errorf("errors = %v, want one with %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCloseReportsAResendOfFailedMessagesAsNotSentWhenItsDeadlineEndsTheWait(t *testing.T) {
+	// The API didn't store the message, so the deadline ends the wait before its resend and reports it as not sent.
+	api := newFakeAPI(t, apiResponse{status: 200, body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],` +
+		`"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`})
+	c, errs := newClient(t, api.URL, Config{ShutdownTimeout: 300 * time.Millisecond})
+
+	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
+	if err := c.Close(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close returned %v, want context.DeadlineExceeded", err)
+	}
+
+	got := errs.vexoErrors(t)
+	// The deadline, not a canceled request that would follow (SPEC C17), as vexo-node and vexo-python report it.
+	if len(api.snapshot()) != 1 || len(got) != 1 || len(got[0].Batch) != 1 || got[0].Status != 0 ||
+		got[0].Error() != "vexo: shutdown deadline reached before the batch was sent" {
+		t.Errorf("%d request(s), errors = %v, want 1 request and the message reported as not sent", len(api.snapshot()), got)
 	}
 }
 

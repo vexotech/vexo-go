@@ -3,6 +3,7 @@ package vexo
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,15 +16,20 @@ import (
 const (
 	maxBackoff    = 30 * time.Second
 	maxRetryAfter = 60 * time.Second
+
+	// The hint in the OnError messages for a redirect, a 2xx that isn't the API's, and a port past 65535, the same in
+	// every Vexo SDK.
+	checkHost = "check the host setting"
 )
 
 // Error reports messages the client could not deliver. OnError receives it.
 type Error struct {
-	// Status is the HTTP status of a rejected batch, or 0.
+	// Status is the HTTP status of a rejected batch or of a 2xx that isn't the API's answer, or 0.
 	Status int
 	// Batch holds the JSON of the messages that weren't delivered: a batch that failed (including
-	// one whose 2xx response broke off, which the API may have stored) or was rejected, or what
-	// was still queued at the shutdown deadline.
+	// one whose 2xx response broke off or isn't the API's answer, which the API may have stored) or
+	// was rejected, failed messages whose resend the shutdown deadline stopped, or what was still
+	// queued at the shutdown deadline.
 	Batch []json.RawMessage
 	// Dropped lists the messages the API dropped, or still reported as failed after the last
 	// retry, each with the API's reason.
@@ -99,6 +105,10 @@ func (c *Client) dropQueue() {
 // backoff (or the API's Retry-After); the messages the API reports as failed are sent again the
 // same way. Dropped messages are reported, not retried.
 func (c *Client) send(batch []json.RawMessage) *Error {
+	// Past 65535, every request would fail as if the network were down (SPEC W3): report each batch at once.
+	if c.badPort {
+		return &Error{msg: "vexo: batch not sent: Host's port must be a number from 0 to 65535; " + checkHost, Batch: batch}
+	}
 	maxRetries := c.maxRetries
 	if c.circuitOpen {
 		maxRetries = 0
@@ -107,50 +117,63 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		resp, body, err := c.post(batch)
 		last := attempt >= maxRetries || c.ctx.Err() != nil
 		wait := backoff(attempt)
+		var failure *Error // what this attempt failed with, when it may be retried: a network error, 429, or 5xx
 		switch {
 		// A 2xx whose body breaks off counts as a network error: its lists of dropped and failed messages are
 		// lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
 		case resp == nil || err != nil && resp.StatusCode/100 == 2:
-			if last {
-				c.circuitOpen = true
-				msg := "vexo: batch not sent: "
-				if resp != nil {
-					msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
-				}
-				return &Error{msg: msg + err.Error(), Batch: batch, Err: err}
+			msg := "vexo: batch not sent: "
+			if resp != nil {
+				msg = fmt.Sprintf("vexo: batch sent, but its HTTP %d response broke off: ", resp.StatusCode)
 			}
+			failure = &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 		case resp.StatusCode/100 == 2:
+			// The API's every answer is a JSON object with a success key. Any other body (a proxy's or a web
+			// server's page, say) came from something else, which may have passed the batch on: it's reported, not
+			// retried, and the circuit is left as it is (SPEC C27). An empty body (a 204, say) counts as delivered.
+			// A map, since a struct field would also match "Success" or "SUCCESS".
+			var envelope map[string]json.RawMessage
+			if len(body) > 0 && (json.Unmarshal(body, &envelope) != nil || envelope["success"] == nil) {
+				return &Error{msg: fmt.Sprintf("vexo: batch sent, but the HTTP %d response isn't the Vexo API's; %s",
+					resp.StatusCode, checkHost), Status: resp.StatusCode, Batch: batch}
+			}
 			c.circuitOpen = false
 			var result struct {
-				Data struct {
-					Dropped []messageResult `json:"dropped"`
-					Failed  []messageResult `json:"failed"`
-				} `json:"data"`
+				Dropped []messageResult `json:"dropped"`
+				Failed  []messageResult `json:"failed"`
 			}
-			// A 2xx body that isn't the API's envelope counts as nothing dropped or failed.
-			_ = json.Unmarshal(body, &result)
-			c.report(batch, result.Data.Dropped, "the server dropped")
-			failed := pick(batch, result.Data.Failed)
+			_ = json.Unmarshal(envelope["data"], &result) // a data that isn't an object: nothing dropped or failed
+			c.report(batch, result.Dropped, "the server dropped")
+			failed := pick(batch, result.Failed)
 			if len(failed) == 0 {
 				return nil
 			}
 			if last {
-				c.report(batch, result.Data.Failed, "the server could not store")
+				c.report(batch, result.Failed, "the server could not store")
 				return nil
 			}
 			batch = failed
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-			if last {
-				c.circuitOpen = true
-				return rejected(resp.StatusCode, body, err, batch)
-			}
+			failure = rejected(resp, body, err, batch)
 			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
 				wait = d
 			}
 		default:
-			return rejected(resp.StatusCode, body, err, batch)
+			return rejected(resp, body, err, batch)
+		}
+		if failure != nil && last {
+			c.circuitOpen = true
+			return failure
 		}
 		c.sleep(wait)
+		// The shutdown deadline ended the wait: report the failure before it (SPEC C17), or, before a resend of
+		// failed messages, the deadline, not the canceled request that would follow.
+		if c.ctx.Err() != nil {
+			if failure != nil {
+				return failure
+			}
+			return &Error{msg: "vexo: shutdown deadline reached before the batch was sent", Batch: batch}
+		}
 	}
 }
 
@@ -183,6 +206,34 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	return resp, body, err
 }
 
+// movedLocation is the header where noRedirects keeps a 3xx's Location.
+const movedLocation = "Vexo-Location"
+
+// noRedirects sends through http.DefaultTransport, read at each request as http.Client reads it, and moves a 3xx's
+// Location out of http.Client's sight, so that http.Client returns the 3xx instead of following it. A redirect is
+// reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body after a 301, 302, or
+// 303, and a 200 to that GET would count as delivered; and it fails a redirect whose Location it can't parse as a
+// network error, before CheckRedirect could refuse it.
+type noRedirects struct{}
+
+func (noRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport := http.DefaultTransport
+	if transport == nil { // as http.Client reports it
+		return nil, errors.New("http: no Client.Transport or DefaultTransport")
+	}
+	resp, err := transport.RoundTrip(req)
+	if err == nil && resp == nil { // as http.Client reports it, naming the caller's transport, not this one
+		return nil, fmt.Errorf("http: RoundTripper implementation (%T) returned a nil *Response with a nil error", transport)
+	}
+	if err == nil && resp.StatusCode/100 == 3 {
+		if location := resp.Header.Get("Location"); location != "" { // a Header can be nil, so set only then
+			resp.Header.Set(movedLocation, location)
+		}
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
+
 // report sends the messages listed in an API response's dropped or failed list to OnError.
 func (c *Client) report(batch []json.RawMessage, results []messageResult, what string) {
 	if len(results) == 0 {
@@ -210,8 +261,15 @@ func (c *Client) sleep(d time.Duration) {
 }
 
 // rejected reports a batch the API answered with a status other than 2xx. bodyErr, if any, cut the body off.
-func rejected(status int, body []byte, bodyErr error, batch []json.RawMessage) *Error {
+func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawMessage) *Error {
+	status := resp.StatusCode
 	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
+	if status/100 == 3 {
+		msg = fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; %s", status, checkHost)
+		if location := resp.Header.Get(movedLocation); location != "" {
+			msg += " (Location: " + location + ")"
+		}
+	}
 	if bodyErr != nil {
 		msg += " (body cut off: " + bodyErr.Error() + ")"
 	}
