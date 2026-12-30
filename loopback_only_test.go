@@ -72,18 +72,23 @@ func takeRefused() []error {
 }
 
 func TestTheLoopbackOnlyGuardRefusesAConnectionToAVexoHostBeforeItIsMade(t *testing.T) {
-	// The canary: without the guard, this would reach production. The attempt is refused with the guard's message,
-	// and taken so that it doesn't fail the run.
-	const message = "loopback-only guard: a test tried to connect to api.vexo.co; "
-	c, errs := newClient(t, "https://api.vexo.co", Config{MaxRetries: -1})
+	// The canary. The guard refuses the default Host, checked directly: no test sends to it, so a guard that stops
+	// covering the client can't make this test the one that reaches production. A batch goes end to end to a name
+	// that can never resolve (.invalid, RFC 2606) and is refused, before it is looked up, with the guard's message.
+	// The attempts are taken so that they don't fail the run.
+	if err := loopbackOnly("api.vexo.co:443"); err == nil || !strings.Contains(err.Error(), "connect to api.vexo.co; ") {
+		t.Errorf("the guard let api.vexo.co through: %v", err)
+	}
+	const message = "loopback-only guard: a test tried to connect to vexo-guard-canary.invalid; "
+	c, errs := newClient(t, "https://vexo-guard-canary.invalid", Config{MaxRetries: -1})
 	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
 	must(t, c.Flush(context.Background()))
 
 	if got := errs.vexoErrors(t); len(got) != 1 || !strings.Contains(got[0].Error(), message) {
 		t.Errorf("errors = %v, want one with %q", got, message)
 	}
-	if got := takeRefused(); len(got) != 1 {
-		t.Errorf("refused %v, want the one attempt", got)
+	if got := takeRefused(); len(got) != 2 {
+		t.Errorf("refused %v, want api.vexo.co and the batch's attempt", got)
 	}
 	if http.DefaultTransport.(*http.Transport).Proxy != nil {
 		t.Error("the default transport has a proxy: the guard would see only the proxy's address")

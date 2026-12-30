@@ -27,11 +27,12 @@ const (
 
 // Error reports messages the client could not deliver. OnError receives it.
 type Error struct {
-	// Status is the HTTP status of a rejected batch, or 0.
+	// Status is the HTTP status of a rejected batch or of a 2xx that isn't the API's answer, or 0.
 	Status int
 	// Batch holds the JSON of the messages that weren't delivered: a batch that failed (including
-	// one whose 2xx response broke off, which the API may have stored) or was rejected, or what
-	// was still queued at the shutdown deadline.
+	// one whose 2xx response broke off or isn't the API's answer, which the API may have stored) or
+	// was rejected, failed messages whose resend the shutdown deadline stopped, or what was still
+	// queued at the shutdown deadline.
 	Batch []json.RawMessage
 	// Dropped lists the messages the API dropped, or still reported as failed after the last
 	// retry, each with the API's reason.

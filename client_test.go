@@ -1265,6 +1265,10 @@ func TestCloseHonorsItsContextDeadline(t *testing.T) {
 	reported := 0
 	for _, e := range errs.vexoErrors(t) {
 		reported += len(e.Batch)
+		// The deadline cancelled the request in flight: its Timeout didn't end it, so the error doesn't say so.
+		if strings.HasSuffix(e.Error(), "(Timeout exceeded)") {
+			t.Errorf("%v: the shutdown deadline ended the request, not Timeout", e)
+		}
 	}
 	if reported != 2 {
 		t.Errorf("reported %d messages, want the one in flight and the one queued", reported)
