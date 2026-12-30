@@ -31,8 +31,8 @@ type Error struct {
 	// was rejected, failed messages whose resend the shutdown deadline stopped, or what was still
 	// queued at the shutdown deadline.
 	Batch []json.RawMessage
-	// Dropped lists the messages the API dropped, or still reported as failed after the last
-	// retry, each with the API's reason.
+	// Dropped lists the messages the API dropped, or reported as failed and won't be resent (still
+	// failed after the last retry, or naming no message of the batch), each with the API's reason.
 	Dropped []DroppedMessage
 	// Err is the underlying error, such as a network error, or nil.
 	Err error
@@ -46,15 +46,15 @@ func (e *Error) Unwrap() error { return e.Err }
 
 // DroppedMessage is a message the API didn't store.
 type DroppedMessage struct {
-	// Message is the message's JSON.
+	// Message is the message's JSON, or nil when the API's entry names no message of the batch.
 	Message json.RawMessage
 	// Reason is the API's reason, such as "event is required".
 	Reason string
 }
 
 // One entry of the dropped or failed list of an API response; Index is the message's position in the request, as
-// the JSON the API sent: a *int would read a missing index, and one that isn't an integer ("1", 1.5, true), as 0,
-// the first message.
+// the JSON the API sent: an int would read a missing index as 0, the first message, and a *int one that isn't an
+// integer ("1", 1.5, true).
 type messageResult struct {
 	Index  json.RawMessage `json:"index"`
 	Reason string          `json:"reason"`
