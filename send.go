@@ -52,16 +52,17 @@ type DroppedMessage struct {
 	Reason string
 }
 
-// One entry of the dropped or failed list of an API response; Index is the message's position in the request.
+// One entry of the dropped or failed list of an API response; Index is the message's position in the request, nil
+// when the entry has none (an int would read that as 0, the first message).
 type messageResult struct {
-	Index  int    `json:"index"`
+	Index  *int   `json:"index"`
 	Reason string `json:"reason"`
 }
 
 // message is the message of batch that r names, or nil when its index names none.
 func (r messageResult) message(batch []json.RawMessage) json.RawMessage {
-	if r.Index >= 0 && r.Index < len(batch) {
-		return batch[r.Index]
+	if r.Index != nil && *r.Index >= 0 && *r.Index < len(batch) {
+		return batch[*r.Index]
 	}
 	return nil
 }
@@ -152,12 +153,14 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			_ = json.Unmarshal(envelope["data"], &result) // a data that isn't an object: nothing dropped or failed
 			c.report(batch, result.Dropped, "the server dropped")
-			failed, _ := pick(batch, result.Failed)
-			if len(failed) == 0 {
-				return nil
-			}
 			if last {
 				c.report(batch, result.Failed, "the server could not store")
+				return nil
+			}
+			failed, unmatched := pick(batch, result.Failed)
+			// An entry that names no message of the batch can't be resent, so it's reported now.
+			c.report(batch, unmatched, "the server could not store")
+			if len(failed) == 0 {
 				return nil
 			}
 			batch = failed

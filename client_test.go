@@ -909,6 +909,52 @@ func TestSendsAgainOnlyTheMessagesTheAPIReportsAsFailed(t *testing.T) {
 	}
 }
 
+func TestReportsAFailedEntryThatNamesNoMessageAtOnce(t *testing.T) {
+	// It can't be resent. One with an index past the batch was never reported, and one with no index was read as
+	// index 0, so the first message was sent again instead. The circuit and the retries are unchanged.
+	for _, tc := range []struct {
+		name, failed string
+		maxRetries   int
+		events       string
+		errors       []string
+	}{
+		{"no entry names a message", `[{"index":7,"reason":"gone"},{"reason":"no index"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 2 message(s): gone [gone@ no index@]"}},
+		{"another entry is resent", `[{"index":1,"reason":"retry"},{"index":-1,"reason":"gone"}]`, 1,
+			"[a b b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"none names a message on the last attempt", `[{"index":7,"reason":"gone"}]`, -1,
+			"[a b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"with another on the last attempt", `[{"index":1,"reason":"retry"},{"index":7,"reason":"gone"}]`, -1,
+			"[a b]", []string{"vexo: the server could not store 2 message(s): retry [retry@b gone@]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, apiResponse{status: 200,
+				body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],"failed":` + tc.failed + `}}`})
+			c, errs := newClient(t, api.URL, Config{FlushAt: 2, MaxRetries: tc.maxRetries})
+
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
+			must(t, c.Capture(Capture{DistinctID: "u", Event: "b"}))
+			must(t, c.Flush(context.Background()))
+
+			var got []string
+			for _, e := range errs.vexoErrors(t) {
+				var entries []string
+				for _, d := range e.Dropped {
+					var m captureMessage
+					if d.Message != nil {
+						must(t, json.Unmarshal(d.Message, &m))
+					}
+					entries = append(entries, d.Reason+"@"+m.Event)
+				}
+				got = append(got, fmt.Sprintf("%s %v", e.Error(), entries))
+			}
+			if events := fmt.Sprint(api.events()); events != tc.events || fmt.Sprint(got) != fmt.Sprint(tc.errors) {
+				t.Errorf("events %s, errors %q; want %s, %q", events, got, tc.events, tc.errors)
+			}
+		})
+	}
+}
+
 func TestReportsMessagesStillFailedAfterTheLastRetry(t *testing.T) {
 	api := newFakeAPI(t, apiResponse{status: 200,
 		body: `{"success":true,"code":200,"data":{"accepted":0,"dropped":[],"failed":[{"index":0,"reason":"Storing failed; retry this message"}]}}`})
