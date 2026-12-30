@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -121,7 +122,7 @@ type Client struct {
 	maxQueueSize    int
 	shutdownTimeout time.Duration
 	onError         func(error)
-	timeout         time.Duration
+	http            *http.Client
 
 	mu     sync.Mutex
 	queue  []json.RawMessage
@@ -185,7 +186,7 @@ func New(apiKey string, config Config) (*Client, error) {
 		maxQueueSize:    orDefault(config.MaxQueueSize, 10000),
 		shutdownTimeout: orDefault(config.ShutdownTimeout, 10*time.Second),
 		onError:         onError,
-		timeout:         orDefault(config.Timeout, 10*time.Second),
+		http:            &http.Client{Transport: noRedirects{}, Timeout: orDefault(config.Timeout, 10*time.Second)},
 		wake:            make(chan struct{}, 1),
 		flushes:         make(chan chan struct{}),
 		closing:         make(chan struct{}),

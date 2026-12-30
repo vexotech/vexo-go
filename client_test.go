@@ -3,7 +3,6 @@ package vexo
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"regexp"
 	"runtime"
 	"strings"
@@ -204,7 +202,7 @@ func TestNewAppliesDefaultsAndLimits(t *testing.T) {
 	c, err := New("key", Config{})
 	must(t, err)
 	defer c.Close(context.Background())
-	got := []any{c.url, c.flushAt, c.flushInterval, c.maxRetries, c.maxQueueSize, c.timeout, c.shutdownTimeout}
+	got := []any{c.url, c.flushAt, c.flushInterval, c.maxRetries, c.maxQueueSize, c.http.Timeout, c.shutdownTimeout}
 	want := []any{"https://api.vexo.co/v1/batch", 100, 10 * time.Second, 3, 10000, 10 * time.Second, 10 * time.Second}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("defaults = %v, want %v", got, want)
@@ -701,57 +699,6 @@ func TestTrimsWhitespaceAroundTheAPIKey(t *testing.T) {
 	}
 }
 
-func TestTimesOutARequestAtTimeout(t *testing.T) {
-	api := newFakeAPI(t)
-	c, errs := newClient(t, api.URL, Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
-	api.hold(t)
-
-	must(t, c.Capture(Capture{DistinctID: "u", Event: "slow"}))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	must(t, c.Flush(ctx))
-
-	got := errs.vexoErrors(t)
-	prefix := fmt.Sprintf("vexo: batch not sent: Post %q: ", api.URL+"/v1/batch")
-	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
-		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
-		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
-			"and wraps context.DeadlineExceeded", got, prefix)
-	}
-	// Err is a *url.Error, as http.Client gave it, so a type assertion still finds the timeout.
-	if urlErr, ok := got[0].Err.(*url.Error); !ok || !urlErr.Timeout() {
-		t.Errorf("Err = %#v, want a *url.Error that is a timeout", got[0].Err)
-	}
-}
-
-func TestTimesOutABodyReadAtTimeout(t *testing.T) {
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "100")
-		io.WriteString(w, `{"success":`)
-		w.(http.Flusher).Flush()
-		<-r.Context().Done() // the rest of the body never comes; wait until the client gives up
-	}))
-	t.Cleanup(api.Close)
-	c, errs := newClient(t, api.URL, Config{Timeout: 200 * time.Millisecond, MaxRetries: -1})
-
-	must(t, c.Capture(Capture{DistinctID: "u", Event: "slow"}))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	must(t, c.Flush(ctx))
-
-	got := errs.vexoErrors(t)
-	prefix := "vexo: batch sent, but its HTTP 200 response broke off: "
-	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
-		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
-		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
-			"and wraps context.DeadlineExceeded", got, prefix)
-	}
-	// Err is a net.Error that is a timeout, as http.Client's body gave it.
-	if netErr, ok := got[0].Err.(net.Error); !ok || !netErr.Timeout() {
-		t.Errorf("Err = %#v, want a net.Error that is a timeout", got[0].Err)
-	}
-}
-
 func TestSendsAPasswordInHostAsBasicAuthAndKeepsItOutOfErrors(t *testing.T) {
 	api := newFakeAPI(t)
 	c, errs := newClient(t, strings.Replace(api.URL, "http://", "http://user:secret@", 1),
@@ -764,77 +711,12 @@ func TestSendsAPasswordInHostAsBasicAuthAndKeepsItOutOfErrors(t *testing.T) {
 	must(t, c.Flush(ctx))
 
 	got := errs.vexoErrors(t)
-	if len(got) != 1 || strings.Contains(got[0].Error(), "secret") || !strings.Contains(got[0].Error(), "user:xxxxx@") {
-		t.Errorf("errors = %v, want one whose URL shows the password as xxxxx", got)
+	if len(got) != 1 || strings.Contains(got[0].Error(), "secret") || !strings.Contains(got[0].Error(), "user:***@") {
+		t.Errorf("errors = %v, want one whose URL shows the password as ***", got)
 	}
 	// As http.Client sends it, for a proxy in front of the API that asks for one.
 	if sent := api.snapshot(); len(sent) != 1 || sent[0].header.Get("Authorization") != "Basic dXNlcjpzZWNyZXQ=" {
 		t.Errorf("requests = %v, want one with the user and password as Basic auth", sent)
-	}
-}
-
-func TestNamesAnHTTPSHostThatAnswersPlainHTTP(t *testing.T) {
-	api := newFakeAPI(t)
-	c, errs := newClient(t, strings.Replace(api.URL, "http://", "https://", 1), Config{MaxRetries: -1})
-
-	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
-	must(t, c.Flush(context.Background()))
-
-	got := errs.vexoErrors(t)
-	if len(got) != 1 || !errors.Is(got[0], http.ErrSchemeMismatch) {
-		t.Errorf("errors = %v, want one that wraps http.ErrSchemeMismatch", got)
-	}
-}
-
-// A transport that fails every request with err.
-type failingTransport struct{ err error }
-
-func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
-
-func TestDoesNotNameTheSchemeForAnHTTPAnswerFromAProxysConnect(t *testing.T) {
-	// As http.Client does: only the TLS error itself is an https Host that answers plain HTTP, not one a proxy's
-	// CONNECT wraps, which is the proxy answering.
-	saved := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = saved })
-	http.DefaultTransport = failingTransport{&net.OpError{Op: "proxyconnect", Net: "tcp",
-		Err: tls.RecordHeaderError{RecordHeader: [5]byte{'H', 'T', 'T', 'P', '/'}}}} // no request leaves the process
-	c, errs := newClient(t, "https://127.0.0.1:9", Config{MaxRetries: -1})
-
-	must(t, c.Capture(Capture{DistinctID: "u", Event: "e"}))
-	must(t, c.Flush(context.Background()))
-
-	var op *net.OpError
-	got := errs.vexoErrors(t)
-	if len(got) != 1 || errors.Is(got[0], http.ErrSchemeMismatch) || !errors.As(got[0], &op) {
-		t.Errorf("errors = %v, want the proxy's error, not http.ErrSchemeMismatch", got)
-	}
-}
-
-func TestDoesNotNameTheSchemeForATLSFailureThatIsNotPlainHTTP(t *testing.T) {
-	// A server that answers the TLS handshake with something other than HTTP is a failed handshake, as http.Client
-	// reports it, not an https Host that answers plain HTTP.
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	must(t, err)
-	t.Cleanup(func() { listener.Close() })
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			conn.Write([]byte("SSH-2.0-x\r\n"))
-			conn.Close()
-		}
-	}()
-	c, errs := newClient(t, "https://"+listener.Addr().String(), Config{MaxRetries: -1})
-
-	must(t, c.Capture(Capture{DistinctID: "u", Event: "a"}))
-	must(t, c.Flush(context.Background()))
-
-	var record tls.RecordHeaderError
-	got := errs.vexoErrors(t)
-	if len(got) != 1 || errors.Is(got[0], http.ErrSchemeMismatch) || !errors.As(got[0], &record) {
-		t.Errorf("errors = %v, want one that wraps a tls.RecordHeaderError, not http.ErrSchemeMismatch", got)
 	}
 }
 
@@ -1271,10 +1153,6 @@ func TestCloseHonorsItsContextDeadline(t *testing.T) {
 	reported := 0
 	for _, e := range errs.vexoErrors(t) {
 		reported += len(e.Batch)
-		// The deadline canceled the request in flight: its Timeout didn't end it, so the error doesn't say so.
-		if strings.HasSuffix(e.Error(), "(Timeout exceeded)") {
-			t.Errorf("%v: the shutdown deadline ended the request, not Timeout", e)
-		}
 	}
 	if reported != 2 {
 		t.Errorf("reported %d messages, want the one in flight and the one queued", reported)

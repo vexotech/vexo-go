@@ -2,8 +2,6 @@ package vexo
 
 import (
 	"bytes"
-	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +9,6 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
-	"net/url"
 	"strconv"
 	"time"
 )
@@ -193,67 +190,46 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	}
 	payload.WriteString("]}")
 
-	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
-	defer cancel()
-	// A request that its own timeout ended says so, as http.Client's error does. The shutdown deadline cancels c.ctx,
-	// which ends ctx with context.Canceled instead.
-	timedOut := func(err error) error {
-		if err != nil && ctx.Err() == context.DeadlineExceeded {
-			return timeoutError{err}
-		}
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, &payload)
+	req, err := http.NewRequestWithContext(c.ctx, http.MethodPost, c.url, &payload)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Each error names the request by its URL without a password, as http.Client's do.
-	fail := func(err error) error { return &url.Error{Op: "Post", URL: req.URL.Redacted(), Err: err} }
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", c.apiKey)
 	req.Header.Set("User-Agent", "vexo-go/"+version)
-	if user := req.URL.User; user != nil {
-		// As http.Client sends it, for a proxy in front of the API that asks for one.
-		password, _ := user.Password()
-		req.SetBasicAuth(user.Username(), password)
-	}
-	// A redirect is reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body
-	// after a 301, 302, or 303, and a 200 to that GET would count as delivered. The transport alone never follows
-	// one; http.Client would also fail a redirect whose Location it can't parse before CheckRedirect could refuse it.
-	transport := http.DefaultTransport
-	if transport == nil { // as http.Client reports it
-		return nil, nil, fail(errors.New("http: no Client.Transport or DefaultTransport"))
-	}
-	resp, err := transport.RoundTrip(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
-		// As http.Client does: an https Host that answers plain HTTP is named, not reported as a bad handshake. Only
-		// the error itself, not one wrapped by a proxy's CONNECT, which is about the proxy.
-		if record, ok := err.(tls.RecordHeaderError); ok && string(record.RecordHeader[:]) == "HTTP/" {
-			err = http.ErrSchemeMismatch
-		}
-		return nil, nil, fail(timedOut(err))
-	}
-	// For a RoundTripper (a test mock, say) that breaks its contract: no response is an error, as with http.Client,
-	// and a nil Body reads as empty.
-	if resp == nil {
-		return nil, nil, fail(errors.New("the transport returned no response"))
-	}
-	if resp.Body == nil {
-		resp.Body = http.NoBody
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	return resp, body, timedOut(err)
+	return resp, body, err
 }
 
-// timeoutError is the error of a request that its own Timeout ended, as http.Client gives it: its message says so, and
-// it is a net.Error whose Timeout is true. A url.Error around it is a timeout too, and stays the outermost error.
-type timeoutError struct{ err error }
+// movedLocation is the header where noRedirects keeps a 3xx's Location.
+const movedLocation = "Vexo-Location"
 
-func (e timeoutError) Error() string   { return e.err.Error() + " (Timeout exceeded)" }
-func (e timeoutError) Unwrap() error   { return e.err }
-func (e timeoutError) Timeout() bool   { return true }
-func (e timeoutError) Temporary() bool { return true }
+// noRedirects sends through http.DefaultTransport, read at each request as http.Client reads it, and moves a 3xx's
+// Location out of http.Client's sight, so that http.Client returns the 3xx instead of following it. A redirect is
+// reported, not followed (SPEC C26): http.Client would resend the POST as a GET without its body after a 301, 302, or
+// 303, and a 200 to that GET would count as delivered; and it fails a redirect whose Location it can't parse as a
+// network error, before CheckRedirect could refuse it.
+type noRedirects struct{}
+
+func (noRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport := http.DefaultTransport
+	if transport == nil { // as http.Client reports it
+		return nil, errors.New("http: no Client.Transport or DefaultTransport")
+	}
+	resp, err := transport.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode/100 == 3 {
+		if location := resp.Header.Get("Location"); location != "" {
+			resp.Header.Set(movedLocation, location)
+		}
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
 
 // report sends the messages listed in an API response's dropped or failed list to OnError.
 func (c *Client) report(batch []json.RawMessage, results []messageResult, what string) {
@@ -287,7 +263,7 @@ func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawM
 	msg := fmt.Sprintf("vexo: batch rejected with HTTP %d: %s", status, body)
 	if status/100 == 3 {
 		msg = fmt.Sprintf("vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; %s", status, checkHost)
-		if location := resp.Header.Get("Location"); location != "" {
+		if location := resp.Header.Get(movedLocation); location != "" {
 			msg += " (Location: " + location + ")"
 		}
 	}
