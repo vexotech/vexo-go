@@ -52,17 +52,18 @@ type DroppedMessage struct {
 	Reason string
 }
 
-// One entry of the dropped or failed list of an API response; Index is the message's position in the request, nil
-// when the entry has none (an int would read that as 0, the first message).
+// One entry of the dropped or failed list of an API response; Index is the message's position in the request, as
+// the JSON the API sent: a *int would read a missing index, and one that isn't an integer ("1", 1.5, true), as 0,
+// the first message.
 type messageResult struct {
-	Index  *int   `json:"index"`
-	Reason string `json:"reason"`
+	Index  json.RawMessage `json:"index"`
+	Reason string          `json:"reason"`
 }
 
-// message is the message of batch that r names, or nil when its index names none.
+// message is the message of batch that r names, or nil when its index isn't a JSON integer that names one.
 func (r messageResult) message(batch []json.RawMessage) json.RawMessage {
-	if r.Index != nil && *r.Index >= 0 && *r.Index < len(batch) {
-		return batch[*r.Index]
+	if i, err := strconv.Atoi(string(r.Index)); err == nil && i >= 0 && i < len(batch) {
+		return batch[i]
 	}
 	return nil
 }

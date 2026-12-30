@@ -910,8 +910,8 @@ func TestSendsAgainOnlyTheMessagesTheAPIReportsAsFailed(t *testing.T) {
 }
 
 func TestReportsAFailedEntryThatNamesNoMessageAtOnce(t *testing.T) {
-	// It can't be resent. One with an index past the batch was never reported, and one with no index was read as
-	// index 0, so the first message was sent again instead. The circuit and the retries are unchanged.
+	// A failed entry that names no message of the batch (an index past it, one that isn't a JSON integer, or none)
+	// can't be resent, so it's reported at once; the entries that name a message are resent as before.
 	for _, tc := range []struct {
 		name, failed string
 		maxRetries   int
@@ -926,6 +926,10 @@ func TestReportsAFailedEntryThatNamesNoMessageAtOnce(t *testing.T) {
 			"[a b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
 		{"with another on the last attempt", `[{"index":1,"reason":"retry"},{"index":7,"reason":"gone"}]`, -1,
 			"[a b]", []string{"vexo: the server could not store 2 message(s): retry [retry@b gone@]"}},
+		{"an index one past the batch", `[{"index":2,"reason":"gone"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 1 message(s): gone [gone@]"}},
+		{"an index that isn't a JSON integer", `[{"index":"1","reason":"a"},{"index":1.5,"reason":"b"},{"index":true,"reason":"c"},{"index":1e0,"reason":"d"},{"index":99999999999999999999,"reason":"e"}]`, 1,
+			"[a b]", []string{"vexo: the server could not store 5 message(s): a [a@ b@ c@ d@ e@]"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPI(t, apiResponse{status: 200,
