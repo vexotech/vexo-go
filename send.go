@@ -58,6 +58,14 @@ type messageResult struct {
 	Reason string `json:"reason"`
 }
 
+// message is the message of batch that r names, or nil when its index names none.
+func (r messageResult) message(batch []json.RawMessage) json.RawMessage {
+	if r.Index >= 0 && r.Index < len(batch) {
+		return batch[r.Index]
+	}
+	return nil
+}
+
 // drain sends everything queued, a batch at a time. Once the shutdown deadline has passed, it
 // reports what is left instead.
 func (c *Client) drain() {
@@ -144,7 +152,7 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			_ = json.Unmarshal(envelope["data"], &result) // a data that isn't an object: nothing dropped or failed
 			c.report(batch, result.Dropped, "the server dropped")
-			failed := pick(batch, result.Failed)
+			failed, _ := pick(batch, result.Failed)
 			if len(failed) == 0 {
 				return nil
 			}
@@ -241,11 +249,7 @@ func (c *Client) report(batch []json.RawMessage, results []messageResult, what s
 	}
 	err := &Error{msg: fmt.Sprintf("vexo: %s %d message(s): %s", what, len(results), results[0].Reason)}
 	for _, r := range results {
-		var m json.RawMessage
-		if r.Index >= 0 && r.Index < len(batch) {
-			m = batch[r.Index]
-		}
-		err.Dropped = append(err.Dropped, DroppedMessage{Message: m, Reason: r.Reason})
+		err.Dropped = append(err.Dropped, DroppedMessage{Message: r.message(batch), Reason: r.Reason})
 	}
 	c.onError(err)
 }
@@ -276,15 +280,16 @@ func rejected(resp *http.Response, body []byte, bodyErr error, batch []json.RawM
 	return &Error{Status: status, Batch: batch, Err: bodyErr, msg: msg}
 }
 
-// pick returns the messages of batch at the indexes in results.
-func pick(batch []json.RawMessage, results []messageResult) []json.RawMessage {
-	var picked []json.RawMessage
+// pick returns the messages of batch that results name, and the results that name none.
+func pick(batch []json.RawMessage, results []messageResult) (picked []json.RawMessage, unmatched []messageResult) {
 	for _, r := range results {
-		if r.Index >= 0 && r.Index < len(batch) {
-			picked = append(picked, batch[r.Index])
+		if m := r.message(batch); m != nil {
+			picked = append(picked, m)
+		} else {
+			unmatched = append(unmatched, r)
 		}
 	}
-	return picked
+	return picked, unmatched
 }
 
 // backoff is exponential with jitter: half of 1s, 2s, 4s... (capped at 30s) plus a random part of the other half.
