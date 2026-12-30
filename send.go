@@ -131,14 +131,12 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 			}
 			failure = &Error{msg: msg + err.Error(), Batch: batch, Err: err}
 		case resp.StatusCode/100 == 2:
-			var envelope struct {
-				Success json.RawMessage `json:"success"`
-				Data    json.RawMessage `json:"data"`
-			}
 			// The API's every answer is a JSON object with a success key. Any other body (a proxy's or a web
 			// server's page, say) came from something else, which may have passed the batch on: it's reported, not
 			// retried, and the circuit is left as it is (SPEC C27). An empty body (a 204, say) counts as delivered.
-			if len(body) > 0 && (json.Unmarshal(body, &envelope) != nil || envelope.Success == nil) {
+			// A map, since a struct field would also match "Success" or "SUCCESS".
+			var envelope map[string]json.RawMessage
+			if len(body) > 0 && (json.Unmarshal(body, &envelope) != nil || envelope["success"] == nil) {
 				return &Error{msg: fmt.Sprintf("vexo: batch sent, but the HTTP %d response isn't the Vexo API's; %s",
 					resp.StatusCode, checkHost), Status: resp.StatusCode, Batch: batch}
 			}
@@ -147,7 +145,7 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 				Dropped []messageResult `json:"dropped"`
 				Failed  []messageResult `json:"failed"`
 			}
-			_ = json.Unmarshal(envelope.Data, &result) // a data that isn't an object: nothing dropped or failed
+			_ = json.Unmarshal(envelope["data"], &result) // a data that isn't an object: nothing dropped or failed
 			c.report(batch, result.Dropped, "the server dropped")
 			failed := pick(batch, result.Failed)
 			if len(failed) == 0 {
@@ -172,7 +170,7 @@ func (c *Client) send(batch []json.RawMessage) *Error {
 		}
 		c.sleep(wait)
 		// The shutdown deadline ended the wait: report the failure before it (SPEC C17), or, before a resend of
-		// failed messages, the deadline, not the cancelled request that would follow.
+		// failed messages, the deadline, not the canceled request that would follow.
 		if c.ctx.Err() != nil {
 			if failure != nil {
 				return failure
@@ -197,11 +195,11 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 
 	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
-	// A request that its own timeout ended says so, as http.Client's message does. The shutdown deadline cancels c.ctx,
+	// A request that its own timeout ended says so, as http.Client's error does. The shutdown deadline cancels c.ctx,
 	// which ends ctx with context.Canceled instead.
 	timedOut := func(err error) error {
 		if err != nil && ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("%w (Timeout exceeded)", err)
+			return timeoutError{err}
 		}
 		return err
 	}
@@ -233,7 +231,7 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 		if record, ok := err.(tls.RecordHeaderError); ok && string(record.RecordHeader[:]) == "HTTP/" {
 			err = http.ErrSchemeMismatch
 		}
-		return nil, nil, timedOut(fail(err))
+		return nil, nil, fail(timedOut(err))
 	}
 	// For a RoundTripper (a test mock, say) that breaks its contract: no response is an error, as with http.Client,
 	// and a nil Body reads as empty.
@@ -247,6 +245,15 @@ func (c *Client) post(batch []json.RawMessage) (*http.Response, []byte, error) {
 	body, err := io.ReadAll(resp.Body)
 	return resp, body, timedOut(err)
 }
+
+// timeoutError is the error of a request that its own Timeout ended, as http.Client gives it: its message says so, and
+// it is a net.Error whose Timeout is true. A url.Error around it is a timeout too, and stays the outermost error.
+type timeoutError struct{ err error }
+
+func (e timeoutError) Error() string   { return e.err.Error() + " (Timeout exceeded)" }
+func (e timeoutError) Unwrap() error   { return e.err }
+func (e timeoutError) Timeout() bool   { return true }
+func (e timeoutError) Temporary() bool { return true }
 
 // report sends the messages listed in an API response's dropped or failed list to OnError.
 func (c *Client) report(batch []json.RawMessage, results []messageResult, what string) {

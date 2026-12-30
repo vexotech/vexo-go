@@ -653,7 +653,7 @@ func TestReportsA2xxWhoseBodyIsNotTheAPIsWithoutChangingTheCircuit(t *testing.T)
 	// left as it is (SPEC C27). The API's every answer is a JSON object with a success key.
 	const want = "vexo: batch sent, but the HTTP 200 response isn't the Vexo API's; check the host setting"
 	for name, body := range map[string]string{"HTML": "<html>ok</html>", "array": "[]", "null": "null",
-		"no success key": `{"data":{}}`, "not UTF-8": "\xff"} {
+		"no success key": `{"data":{}}`, "not UTF-8": "\xff", "Success, not success": `{"Success":true}`} {
 		t.Run(name, func(t *testing.T) {
 			retry := apiResponse{status: 500, header: map[string]string{"Retry-After": "0"}}
 			page := apiResponse{status: 200, body: body}
@@ -713,12 +713,14 @@ func TestTimesOutARequestAtTimeout(t *testing.T) {
 
 	got := errs.vexoErrors(t)
 	prefix := fmt.Sprintf("vexo: batch not sent: Post %q: ", api.URL+"/v1/batch")
-	var urlErr *url.Error
 	if len(got) != 1 || got[0].Status != 0 || !errors.Is(got[0], context.DeadlineExceeded) ||
-		!errors.As(got[0], &urlErr) || !urlErr.Timeout() ||
 		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
 		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
-			"and wraps a url.Error that is a timeout", got, prefix)
+			"and wraps context.DeadlineExceeded", got, prefix)
+	}
+	// Err is a *url.Error, as http.Client gave it, so a type assertion still finds the timeout.
+	if urlErr, ok := got[0].Err.(*url.Error); !ok || !urlErr.Timeout() {
+		t.Errorf("Err = %#v, want a *url.Error that is a timeout", got[0].Err)
 	}
 }
 
@@ -743,6 +745,10 @@ func TestTimesOutABodyReadAtTimeout(t *testing.T) {
 		!strings.HasPrefix(got[0].Error(), prefix) || !strings.HasSuffix(got[0].Error(), " (Timeout exceeded)") {
 		t.Errorf("errors = %v, want one without a status that starts with %q, ends with (Timeout exceeded), "+
 			"and wraps context.DeadlineExceeded", got, prefix)
+	}
+	// Err is a net.Error that is a timeout, as http.Client's body gave it.
+	if netErr, ok := got[0].Err.(net.Error); !ok || !netErr.Timeout() {
+		t.Errorf("Err = %#v, want a net.Error that is a timeout", got[0].Err)
 	}
 }
 
@@ -1158,7 +1164,7 @@ func TestCloseReportsWhatTheLastAttemptGotWhenItsDeadlineEndsTheWait(t *testing.
 
 func TestCloseReportsANetworkErrorWhenItsDeadlineEndsTheWait(t *testing.T) {
 	// The deadline comes before the backoff (at least 500 ms) ends: the refused connection is reported, not the
-	// cancelled request that would follow (SPEC C17).
+	// canceled request that would follow (SPEC C17).
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
 	host := "http://" + listener.Addr().String()
@@ -1236,7 +1242,7 @@ func TestCloseReportsAResendOfFailedMessagesAsNotSentWhenItsDeadlineEndsTheWait(
 	}
 
 	got := errs.vexoErrors(t)
-	// The deadline, not a cancelled request that would follow (SPEC C17), as vexo-node and vexo-python report it.
+	// The deadline, not a canceled request that would follow (SPEC C17), as vexo-node and vexo-python report it.
 	if len(api.snapshot()) != 1 || len(got) != 1 || len(got[0].Batch) != 1 || got[0].Status != 0 ||
 		got[0].Error() != "vexo: shutdown deadline reached before the batch was sent" {
 		t.Errorf("%d request(s), errors = %v, want 1 request and the message reported as not sent", len(api.snapshot()), got)
@@ -1265,7 +1271,7 @@ func TestCloseHonorsItsContextDeadline(t *testing.T) {
 	reported := 0
 	for _, e := range errs.vexoErrors(t) {
 		reported += len(e.Batch)
-		// The deadline cancelled the request in flight: its Timeout didn't end it, so the error doesn't say so.
+		// The deadline canceled the request in flight: its Timeout didn't end it, so the error doesn't say so.
 		if strings.HasSuffix(e.Error(), "(Timeout exceeded)") {
 			t.Errorf("%v: the shutdown deadline ended the request, not Timeout", e)
 		}

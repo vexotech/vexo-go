@@ -2,10 +2,12 @@ package vexo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -92,5 +94,22 @@ func TestTheLoopbackOnlyGuardRefusesAConnectionToAVexoHostBeforeItIsMade(t *test
 	}
 	if http.DefaultTransport.(*http.Transport).Proxy != nil {
 		t.Error("the default transport has a proxy: the guard would see only the proxy's address")
+	}
+}
+
+func TestTheLoopbackOnlyGuardFailsTheRunWhenARefusalIsLeft(t *testing.T) {
+	// A refusal that no test takes fails the run, even when every test passes: the test binary runs again, on this
+	// test alone, with the child's part switched on.
+	if os.Getenv("VEXO_LOOPBACK_ONLY_CHILD") == "1" {
+		_ = loopbackOnly("vexo-guard-canary.invalid:443")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTheLoopbackOnlyGuardFailsTheRunWhenARefusalIsLeft$")
+	cmd.Env = append(os.Environ(), "VEXO_LOOPBACK_ONLY_CHILD=1")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 ||
+		!strings.Contains(string(out), "loopback-only guard: a test tried to connect to vexo-guard-canary.invalid; ") {
+		t.Errorf("the child ended with %v and wrote %q, want exit status 1 and the refusal", err, out)
 	}
 }
