@@ -145,10 +145,12 @@ type Client struct {
 
 // New returns a client that sends to the app with this API key, and starts its goroutine.
 func New(apiKey string, config Config) (*Client, error) {
+	// Only an empty key is an error: a key of only whitespace was accepted before, and the API rejects each batch it
+	// sends, which reaches OnError; an error here could stop a program that starts today.
 	if apiKey == "" {
 		return nil, errors.New("vexo: an API key is required")
 	}
-	// A Host that's empty or only ASCII whitespace selects the default. Any other loses ASCII whitespace around it and
+	// A Host that's empty or only whitespace selects the default. Any other loses ASCII whitespace around it and
 	// slashes at its end, in any mix, as a .env file can leave them (SPEC W3): one of only slashes isn't a URL.
 	host := strings.TrimSpace(config.Host)
 	if host == "" {

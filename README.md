@@ -115,7 +115,7 @@ Cloud Run with request-based billing gives your container CPU only while it hand
 
 ### `vexo.New(apiKey string, config vexo.Config) (*vexo.Client, error)`
 
-Returns a client and starts its goroutine. Whitespace around `apiKey`, such as the newline at the end of a key read from a file, is removed. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL. A zero field of `Config` selects its default.
+Returns a client and starts its goroutine. Whitespace around `apiKey`, such as the newline at the end of a key read from a file, is removed. It returns an error when `apiKey` is empty or `Host` isn't an `http` or `https` URL; a key of only whitespace is accepted, and the API then rejects each batch, which reaches `OnError`. A zero field of `Config` selects its default.
 
 | Field | Default | Description |
 | --- | --- | --- |

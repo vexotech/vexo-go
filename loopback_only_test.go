@@ -14,14 +14,17 @@ import (
 // Tests may connect only to this machine: a connection to any other host fails before a byte leaves the process, so no
 // test can reach Vexo's production API (api.vexo.co, the default Host), as tests of another Vexo SDK did once and nearly
 // did again. The client sends through http.DefaultTransport and builds no transport of its own; a test that swaps in
-// its own RoundTripper sends nothing. TestMain wraps the default transport's DialContext, which dials a proxy too and
-// gets the host name before it is looked up. Each refused attempt fails the run, unless the canary test took it.
+// its own RoundTripper sends nothing. TestMain turns the default transport's proxy off, since DialContext would see
+// only a proxy's address, and the proxy would be asked to CONNECT to the real host (HTTPS_PROXY pointing at a local
+// proxy, say). It then wraps DialContext, which gets the host name before it is looked up. Each refused attempt fails
+// the run, unless the canary test took it.
 func TestMain(m *testing.M) {
 	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok || transport.DialContext == nil || transport.DialTLSContext != nil {
 		fmt.Fprintln(os.Stderr, "loopback-only guard: http.DefaultTransport doesn't dial through DialContext")
 		os.Exit(1)
 	}
+	transport.Proxy = nil // no test goes through a proxy: ProxyFromEnvironment never proxies a loopback host
 	dial := transport.DialContext
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if err := loopbackOnly(addr); err != nil {
@@ -81,5 +84,8 @@ func TestTheLoopbackOnlyGuardRefusesAConnectionToAVexoHostBeforeItIsMade(t *test
 	}
 	if got := takeRefused(); len(got) != 1 {
 		t.Errorf("refused %v, want the one attempt", got)
+	}
+	if http.DefaultTransport.(*http.Transport).Proxy != nil {
+		t.Error("the default transport has a proxy: the guard would see only the proxy's address")
 	}
 }
